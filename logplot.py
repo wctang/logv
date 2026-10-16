@@ -3195,7 +3195,8 @@ class McpBridge(QObject):
         self._add_tool(
             "load_files",
             "Load CSV or CSV.ZST log files into the viewer. Returns row count and time "
-            "range (Unix seconds) for each file. Files already loaded are left untouched.",
+            "range for each file (Unix seconds unless time_format is 'iso'). Files already "
+            "loaded are left untouched.",
             {
                 "type": "object",
                 "properties": {
@@ -3203,7 +3204,10 @@ class McpBridge(QObject):
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Absolute paths of CSV / CSV.ZST files to load.",
-                    }
+                    },
+                    "time_format": {"type": "string",
+                                    "description": "'unix' (default) or 'iso' for the returned "
+                                                   "start/end times."},
                 },
                 "required": ["paths"],
                 "additionalProperties": False,
@@ -3213,8 +3217,15 @@ class McpBridge(QObject):
         self._add_tool(
             "list_files",
             "List the log files currently loaded in the viewer, with row/column counts and "
-            "time range (Unix seconds). Files stay loaded until the human removes them.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
+            "time range (Unix seconds unless time_format is 'iso'). Files stay loaded until "
+            "the human removes them.",
+            {"type": "object",
+             "properties": {
+                 "time_format": {"type": "string",
+                                 "description": "'unix' (default) or 'iso' for the returned "
+                                                "start/end times."},
+             },
+             "additionalProperties": False},
             self._tool_list_files,
         )
         self._add_tool(
@@ -3642,15 +3653,21 @@ class McpBridge(QObject):
 
     # --- tools ---
 
-    def _describe_file(self, path, df):
-        """The per-file summary shared by load_files and list_files."""
+    def _describe_file(self, path, df, fmt=None):
+        """The per-file summary shared by load_files and list_files.
+
+        `fmt` formats the start/end timestamps only; the durations that follow (sampling
+        interval, largest gap) are numbers of seconds whatever the caller asked for.
+        """
+        if fmt is None:
+            fmt = float
         entry = {
             "file": path,
             "name": os.path.basename(path),
             "rows": int(len(df)),
             "columns": int(df.shape[1]),
-            "start": float(df.index[0]) / 1e9 if len(df) else None,
-            "end": float(df.index[-1]) / 1e9 if len(df) else None,
+            "start": fmt(float(df.index[0]) / 1e9) if len(df) else None,
+            "end": fmt(float(df.index[-1]) / 1e9) if len(df) else None,
         }
         # How the file was read (and whether that read is trustworthy), then the slow scan.
         entry.update(self.viewer.load_info.get(path, {}))
@@ -3707,21 +3724,25 @@ class McpBridge(QObject):
         if to_load:
             self.viewer.load_csv_files(to_load)
 
+        fmt, _tz = self._time_formatter(args)
         for path in wanted:
             df = self.viewer.dataframes.get(path)
             if df is None:
                 reason = self.viewer.load_info.get(path, {}).get("failed", "not loaded")
                 failed.append({"file": path, "reason": reason})
                 continue
-            entry = self._describe_file(path, df)
+            entry = self._describe_file(path, df, fmt)
             if path not in to_load:
                 entry["already_loaded"] = True
             loaded.append(entry)
-        return {"loaded": loaded, "failed": failed}
+        return {"loaded": loaded, "failed": failed,
+                "tz": _offset_text(self.viewer.x_axis.utcOffset)}
 
     def _tool_list_files(self, args):
-        return {"files": [self._describe_file(path, df)
-                          for path, df in self.viewer.dataframes.items()]}
+        fmt, _tz = self._time_formatter(args)
+        return {"files": [self._describe_file(path, df, fmt)
+                          for path, df in self.viewer.dataframes.items()],
+                "tz": _offset_text(self.viewer.x_axis.utcOffset)}
 
     def _tool_list_series(self, args):
         requested = args.get("file")

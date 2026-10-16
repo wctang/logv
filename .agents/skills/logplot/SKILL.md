@@ -72,10 +72,6 @@ the bash form — for cmd.exe swap the slashes, for PowerShell add `&`.
   attached the output goes to NUL while exceptions surface as a MessageBox instead of a
   traceback. Use the runtime interpreter above; the exes are how the user launches the
   GUI.
-- If the deployment still has a `.bat` wrapper (older ones shipped `logplot.bat`), do not
-  use it: those end in `pause` — which blocks a non-interactive shell — and run under
-  `uv run`, which may resolve a different interpreter than the deployed runtime. The
-  current deployment has none; call the runtime interpreter directly.
 - If `<log_tools>\runtime\python.exe` is missing, stop and ask the user for their `log_tools`
   directory. Diagnose before falling back: `py -3 -c "import sys; print(sys.executable)"`
   and `where python` tell you whether PATH has a real interpreter or only the stub — report
@@ -189,10 +185,11 @@ A window can be given two ways, in every tool that takes one: `t1`/`t2`, or the 
 `center`/`span` ("the ten minutes around this moment") — same thing said differently, never
 mixed in one call.
 
-Every tool that answers over a *window* — `get_window`, `find_changes`, `find_text`,
-`search_text`, `zoom_to`, `highlight_range`, `measure_delta`, `get_view_range` — takes
-`time_format: "iso"` and then answers with the instance's offset; inputs accept ISO 8601
-either way. `list_files` is the exception: its `start` / `end` are Unix seconds only.
+Every tool that reports a time takes `time_format: "iso"` — `get_window`, `find_changes`,
+`find_text`, `search_text`, `zoom_to`, `highlight_range`, `measure_delta`,
+`get_view_range`, and the file summaries from `list_files` / `load_files` — and then
+answers with the instance's offset in `tz`; inputs accept ISO 8601 either way. Durations
+(`sampling_median_s`, `largest_gap_s`, `delta_s`, `held_seconds`) stay numbers of seconds.
 
 ### PowerShell: pass JSON as a file, not inline
 

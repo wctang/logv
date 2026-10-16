@@ -58,14 +58,14 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`）、`list_files` / `load_files` 的 `time_format`（時間轉 ISO、持續時間不受影響、失敗原因），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（16 項，全部上線）
 
 | 工具 | 接到哪裡 | 狀態 |
 |---|---|---|
-| `load_files(paths)` | `load_csv_files`（idempotent，失敗列進 `failed[].reason`） | ✅ Phase 1 |
-| `list_files()` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
+| `load_files(paths, time_format?)` | `load_csv_files`（idempotent，失敗列進 `failed[].reason`；`start`/`end` 受 `time_format` 影響） | ✅ |
+| `list_files(time_format?)` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
 | `list_series(file?, detail?)` | `dataframes` + `series` + `active_text_series`；`kinds` / `plotted` / `labels` / `text_tracked`，`values`（enum 值清單）、**`kind_reason`**（每個 kind 的「N distinct vs 門檻」原字串）、多檔 `same_as` 去重、`kind_conflicts`；`detail=true` 另附 `facts`（`distinct` / `changes` / `constant` / `duplicate_of` / `same_timing_as` / `value_pairs`） | ✅ |
 | `find_changes(file?, t1?, t2?, kind?, prefix?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數；`t1` / `t2` 省略＝該檔自己的取樣範圍（全檔），每檔回報 `t1` / `t2` / `samples` / `sample_start` / `sample_end`（窗內實際樣本範圍，空窗時省略）；`kind` / `prefix` 過濾，未變動計數一併限定在過濾內 | ✅ |
 | `get_window(file?, column?, columns?, t1, t2, center?, span?, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 七種可指定模式（`segments` / `transitions` / `turns` / `diff` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；窗可用 `t1`/`t2` 或 `center`/`span`；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
@@ -136,7 +136,6 @@ flowchart LR
 | # | 項目 | 說明 |
 |---|---|---|
 | N16 | `transitions` 行補 `t_end` | `[time, from, to, held_seconds]` 需手算 run 區間（多處心算）；多一個欄位消除手算與 off-by-one 風險，同時是「held 屬新值」語義的落地寫法 |
-| 小項 | `list_files` / `load_files` 的 `time_format` | 兩者的 `start` / `end` 只回 Unix 秒（`list_files` 連參數都不收，多給會被忽略），而其他 8 個回時間的工具都吃 `time_format`。schema 已明寫 Unix 秒，所以不算說謊，只是不一致；要做就是把兩處的 `start` / `end` 也走 `_time_formatter`（約 3 行） |
 
 ### D. 架構（需決議）
 
@@ -149,7 +148,7 @@ flowchart LR
 - **context 爆掉**：工廠 log 動輒百萬列，工具永遠不回傳原始 df，只回聚合摘要與下採樣點。
 - **tool schema 精簡**：模型對巢狀 object 與 enum 耐受度低，schema 手寫成扁平 `string` / `number` / `boolean`。
 - **GUI 阻塞**：GUI 開著 modal dialog 時工具會卡住，靠 `Event.wait` 逾時回錯（60 s）；HTTP 本身已在 worker thread。同一個 GUI 的 GUI thread 仍序列化（並行度 1），而 `server busy` 的守門檻只數「**排隊中**的呼叫」（`MCP_MAX_PENDING_CALLS` = 8）：實測 40 個快速的 `find_changes` 全檔併發**全部成功**（2.5 s 跑完，因為單次只有 ~0.06 s、佇列沒堆起來），要觸發得靠慢呼叫（大 `load_files`、重窗、modal dialog 佔住 GUI thread）。所以「≤8」是安全預設，不是硬牆。
-- **`logplot.exe` / `logcsv.exe` 不能當 client**：兩者與 `_software/PyStand-v1.1.5-exe.zip` 的 `PyStand-x64-GUI/PyStand.exe` 位元組相同；PyStand GUI 版在跑 `logplot.py` 前 `AttachConsole` + `freopen("CONOUT$")`，並在 Python 端把 `sys.stdout` 設成 `CONOUT$`，所以 pipe／`> out.json`／agent 捕捉一律是 **0 bytes**（實測 `status` exit code 正確但 stdout+stderr 空、`--help` 空）；attach 不到 console 時輸出進 NUL、例外改跳 MessageBox。要單一 exe，得改用 zip 內的 `PyStand-x64-CLI/PyStand.exe`（已實測 pipe 正常），代價是雙擊 GUI 時多一個 console 視窗。另：本 repo 與 `D:\log_tools` 都已無 `logplot.bat` / `logcsv.bat`（刪除已隨 commit `update.` 進歷史，全機掃過只剩 `clean_cache.bat` / `db2zst.bat` 之類的維運用批次檔）；部署的 `D:\log_tools\logplot.py` 已含 MCP（實測 `status` 可用）。
+- **`logplot.exe` / `logcsv.exe` 不能當 client**：兩者與 `_software/PyStand-v1.1.5-exe.zip` 的 `PyStand-x64-GUI/PyStand.exe` 位元組相同；PyStand GUI 版在跑 `logplot.py` 前 `AttachConsole` + `freopen("CONOUT$")`，並在 Python 端把 `sys.stdout` 設成 `CONOUT$`，所以 pipe／`> out.json`／agent 捕捉一律是 **0 bytes**（實測 `status` exit code 正確但 stdout+stderr 空、`--help` 空）；attach 不到 console 時輸出進 NUL、例外改跳 MessageBox。要單一 exe，得改用 zip 內的 `PyStand-x64-CLI/PyStand.exe`（已實測 pipe 正常），代價是雙擊 GUI 時多一個 console 視窗。另：部署的 `D:\log_tools\logplot.py` 已含 MCP（實測 `status` 可用）。
 - **omp 會改寫字串參數**：送出前把字串值中「像內部 URL」的（含 `local://`、file-backed 內部 URL）換成實際檔案路徑，參數驗證要以改寫後的 payload 為準；另 `i` 欄位會被剝除。
 - **埠衝突**：第二個實例 bind 失敗只印 `[mcp] could not listen on 127.0.0.1:8790`，程式照常運作，不影響正在跑的那個。
 - **強制終止留探索檔**：非正常關閉會留下探索檔（只在 `closeEvent` 刪除）；客戶端以 `discovery_stale: true` 辨識，`start` 會覆蓋。探索檔與 launch log 的路徑由 client 的 `discovery_file` / `launch_log` 欄位為準（`tempfile.gettempdir()` 找不到可用 temp dir 時會回退到行程的 cwd，實測可能落在 `<log_tools>`）。

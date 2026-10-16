@@ -420,6 +420,59 @@ class DiffRows(unittest.TestCase):
         self.assertIn("'segments' or 'turns'", str(ctx.exception))
 
 
+class _FilesReader:
+    """Just enough of McpBridge to summarise loaded files without a viewer."""
+
+    _describe_file = McpBridge._describe_file
+    _time_formatter = McpBridge._time_formatter
+
+    def __init__(self):
+        index = pd.Index([0, 60], dtype="int64") * 1_000_000_000
+        self.loaded_calls = []
+        self.viewer = types.SimpleNamespace(
+            dataframes={"a.csv": pd.DataFrame({"msg": ["a", "b"]}, index=index)},
+            load_info={},
+            x_axis=types.SimpleNamespace(utcOffset=-8 * 3600),
+            file_summary_stats=lambda path: {"sampling_median_s": 60.0, "largest_gap_s": 60.0,
+                                             "constant_count": 0, "constant_columns": []},
+            load_csv_files=lambda paths: self.loaded_calls.append(list(paths)))
+
+
+class FileSummaries(unittest.TestCase):
+    """load_files / list_files report their times the way every other tool does."""
+
+    def test_times_follow_time_format_and_durations_do_not(self):
+        reader = _FilesReader()
+        unix = McpBridge._tool_list_files(reader, {})
+        entry = unix["files"][0]
+        self.assertEqual((entry["start"], entry["end"]), (0.0, 60.0))
+        self.assertEqual(unix["tz"], "+08:00")
+        self.assertEqual(entry["sampling_median_s"], 60.0)
+
+        iso = McpBridge._tool_list_files(reader, {"time_format": "iso"})
+        self.assertEqual((iso["files"][0]["start"], iso["files"][0]["end"]),
+                         ("1970-01-01T08:00:00.000+08:00", "1970-01-01T08:01:00.000+08:00"))
+        self.assertEqual(iso["files"][0]["sampling_median_s"], 60.0)   # a duration, untouched
+        with self.assertRaises(ValueError):
+            McpBridge._tool_list_files(reader, {"time_format": "utc"})
+
+    def test_load_files_reports_the_same_range_and_the_failures(self):
+        reader = _FilesReader()
+        viewed = McpBridge._tool_load_files(reader, {"paths": ["a.csv"], "time_format": "iso"})
+        self.assertEqual(viewed["loaded"][0]["start"], "1970-01-01T08:00:00.000+08:00")
+        self.assertTrue(viewed["loaded"][0]["already_loaded"])
+        self.assertEqual(viewed["tz"], "+08:00")
+        self.assertEqual(reader.loaded_calls, [])                  # nothing was re-read
+        self.assertEqual(viewed["failed"], [])
+
+        missing = McpBridge._tool_load_files(reader, {"paths": ["nope.csv"]})
+        self.assertEqual(reader.loaded_calls, [["nope.csv"]])
+        self.assertEqual([f["file"] for f in missing["failed"]], ["nope.csv"])
+        self.assertEqual(missing["failed"][0]["reason"], "not loaded")
+        with self.assertRaises(ValueError):
+            McpBridge._tool_load_files(reader, {"paths": []})
+
+
 class McpRegressions(unittest.TestCase):
     def test_fleet_debounce_matches_per_file_runs(self):
         times = pd.Index([0, 1, 2, 3, 4], dtype="int64") * 1_000_000_000
