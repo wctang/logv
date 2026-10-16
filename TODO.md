@@ -1,6 +1,6 @@
 # TODO — logplot MCP server（外部 agent 控制介面）
 
-狀態（2026-10-16 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**；契約測試 `mcp_test.py` **286/286**（基線＝案例 C 九檔 fixture，冷啟動、真 GUI + 真 `.zst`、全程 HTTP）。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。
+狀態（2026-10-16 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。
 
 - 本檔只保留**決策、硬限制、介面契約、待辦、風險**。完成紀錄（Phase 1/2、Phase 2.5 的 W1–W11、M1–M5 里程碑、方案 1 落地與驗證）已移除，細節查 git 歷史（2026-10-16 之前的版本）。
 - 待辦編號沿用已併入本檔的 `suggest.md` 的 `N#` / `R#`（該檔已刪除，編號仍是雙方共同語彙）。★ ＝ 建議先做。
@@ -48,6 +48,16 @@ flowchart LR
 ## 協定實作（現況）
 
 手寫 JSON-RPC 2.0 的 MCP Streamable HTTP 子集：`initialize`（echo client 版號，支援 2024-11-05 / 2025-03-26 / 2025-06-18）、`notifications/initialized`（202 空 body）、`ping`、`tools/list`、`tools/call`；`GET /mcp` 回 405（讓 client 靜默停用背景 SSE listener）；不做 SSE 串流。工具回傳含 `content` 的 dict 時原樣透傳（`screenshot_plot` 的 image 走這條），其餘包成單一 text content。逾時 60 s 回 `isError`；待處理 > 8 筆回 `server busy`。
+
+## 測試
+
+`test_mcp_regressions.py`（`unittest`，不需 GUI，用假 bridge 直呼 `McpBridge` 的方法）：
+
+```bash
+"<log_tools>\runtime\python.exe" test_mcp_regressions.py
+```
+
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」。
 
 ## 工具清單（16 項，全部上線）
 
@@ -162,4 +172,5 @@ flowchart LR
 - **格式假設**：任何以「看過的 log 內容」為依據的解析（欄名語意、值文法、單位、碼表）都會在下一批 log 失效；伺服器不得內建語意。時間戳解析鏈亦同——已測的檔全命中同一 format 分支屬清單巧合，解析歧義只以 `timestamp_ambiguous` 回報。
 - **Unix 秒是 float**：2026 年解析度約 240 ns，把 `list_files` 回的 `end` 原樣丟回去當 `t1 == t2` 可能落在樣本旁邊（回 `samples: 0`），已用 `window_too_small` 明示。
 - **`find_text` 的 ReDoS 殘餘風險**：`re` 無可中斷的比對，**單一值的災難性回溯仍會卡到 client 逾時**；現有防護為 pattern 長度上限、巢狀量詞啟發式、5 s 牆鐘預算（在「多個值」層級檢查）、逐值 try/except。要根治需換有時限的 regex 引擎＝加依賴，與零新依賴衝突。**5 s 預算路徑本身未被測試涵蓋**（要觸發它得先有能繞過啟發式又會卡住的 pattern）。`search_text` 的 `q` 走 `str.contains`，沒有這四道防護（比對範圍僅已勾選的文字系列，規模小得多，但呼叫端仍應避免病態 pattern）。
+- **端到端契約測試缺口**：原 286 項的 `mcp_test.py`（真 GUI + 真 `.zst` + 真 HTTP，基線是案例 C 九檔 `log-20260928_mpc_ctrl_101…109.csv.zst`，206 欄同 schema）已移除——那批 fixture 不在 repo 內，`C:\Users\viking\test-log` 也已不存在，套件無法重現；它的 ground-truth 產生器（`_tmp/measure_fleet.py`、`_tmp/fleet_ground_truth.json`）與執行時產生的 `_tmp` fixture 一併刪除。留下的自動化覆蓋只有 `test_mcp_regressions.py`（單元層，見「測試」）。要恢復端到端覆蓋，得先決定 fixture 放哪：repo 內的小樣本 log，或一支可重現的產生腳本。
 - **skill 只在 session 邊界被重讀**：新 session 或 `/clear` 之後才會進系統提示的技能清單。
