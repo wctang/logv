@@ -117,27 +117,28 @@ flowchart LR
 
 ## 待辦
 
-### B. 異常總覽
+### A. 異常總覽
 
 | # | 項目 | 說明（含證據） |
 |---|---|---|
 | ★N12 | gap 偵測（N7 空窗項的具體化） | `list_files` 給 `largest_gap_s` 但不給位置；案例 D 靠 `alarm_data` 恰好跨 gap、其 held 與 `largest_gap_s` 完全相等才定位到 00:31:40→06:46:22——換一份沒有跨 gap 字串的 log 就無從下手。建議 `list_files` 加選參 `gap_threshold_s` 回傳 `[{t_before, t_after, gap_s}]`（算 `largest_gap_s` 時已掃過 timestamp 欄，增量成本低），或獨立 `find_gaps`（`t1` / `t2`、`min_gap_s`、`limit`） |
-| N7 | 異常總覽工具 | 列出 text 欄的 distinct 值與首次出現時間（`find_text` 只能事後猜 pattern）；空窗清單見 N12 |
+| N7 | 異常總覽工具 | **部分已被覆蓋**：text 欄的相異值清單不必先想 pattern——`find_text` 用 `regex=true, pattern="."` 就會列出去重後的值與次數（實測 `alarm_data` 1 h 窗：14 筆命中 / 2 個相異值）。仍缺的是「**首現時間**」與「不用先給窗/pattern 的清單式入口」（現在得先挑一個窗）；空窗清單見 N12 |
 
-### D. 語意對映（需決議）
+### B. 語意對映（需決議）
 
 | # | 項目 | 說明 |
 |---|---|---|
-| N15 | `load_signal_list` tool（或修正 skill 文字） | SKILL.md 說「意義來自 loaded SignalList」，但 16 個 tool 無載入入口——文件承諾了、能力不存在（案例 D 的 `servo_alarm_code` `95.5` vs `95.3`、mode 數字碼只能留「待查」）。建議加 `load_signal_list(path)`（或 `list_series` 加 `signal_list` 參數）把 enum 值對映 label；順帶讓低基數 **text** 欄（`alarm_data` 17 個相異字串）也回 distinct values（目前只有 enum 有 `values`） |
+| N15 | `load_signal_list` tool（可選） | SKILL.md 原本寫「意義來自 loaded SignalList」但 16 個 tool 無載入入口——**文件已在 2026-10-16 改成「沒有工具會載入 SignalList，自己讀或問使用者是哪個檔」**，所以「文件承諾了、能力不存在」這條已經不成立。剩下的純功能選項：加 `load_signal_list(path)`（或 `list_series` 加 `signal_list` 參數）把 enum 值對映 label，讓呼叫端少做一次人工 join；順帶讓低基數 **text** 欄（`alarm_data`）也回 distinct values（目前只有 enum 有 `values`，而 text 欄可以用 `find_text` 的 `pattern="."` 補，見 N7）。要做才做，不做也沒有文件不一致 |
 | R1 | 語意相關的既有決議 | enum `labels` 碼表不內建（以 `values` + 使用者 / SignalList 補語意）；`alarm_data` 不解析內容文法（**已以 `mode="diff"` 落地**：只做文字增刪、不切 token、不解讀 `i:`/`o:`/`s:`/`m:`）；`kind` 單檔門檻誤標只報不統一；「呼叫端覆寫 `kind`」不採納 |
 
-### F. 小改
+### C. 小改
 
 | # | 項目 | 說明 |
 |---|---|---|
 | N16 | `transitions` 行補 `t_end` | `[time, from, to, held_seconds]` 需手算 run 區間（多處心算）；多一個欄位消除手算與 off-by-one 風險，同時是「held 屬新值」語義的落地寫法 |
+| 小項 | `list_files` / `load_files` 的 `time_format` | 兩者的 `start` / `end` 只回 Unix 秒（`list_files` 連參數都不收，多給會被忽略），而其他 8 個回時間的工具都吃 `time_format`。schema 已明寫 Unix 秒，所以不算說謊，只是不一致；要做就是把兩處的 `start` / `end` 也走 `_time_formatter`（約 3 行） |
 
-### G. 架構（需決議）
+### D. 架構（需決議）
 
 - **R2a 抽出 Qt-free `LogQueryEngine`**（無論是否做 CLI 皆為純收益）：把 `_tool_*` 抽離 Qt，讓契約測試變成純 pandas。只有 `load_files`（`viewer.load_csv_files`）與時區讀取（`viewer.x_axis.utcOffset`）真的綁 GUI；`viewer.series` 需確認只讀資料欄位。
 - **R2b 若做 batch CLI，四條硬約束**：① 必須單 process 多查詢（stdin JSONL / `--script`），否則比 MCP 慢 40 倍以上；② 必須 lazy import Qt（否則每次多付約 1.9 s）；③ 必須與 MCP 共用同一份 `_tool_*` 與輸出契約；④ `sys.stdout.reconfigure(encoding="utf-8")`（cmd.exe 預設 cp950）。
@@ -147,8 +148,8 @@ flowchart LR
 
 - **context 爆掉**：工廠 log 動輒百萬列，工具永遠不回傳原始 df，只回聚合摘要與下採樣點。
 - **tool schema 精簡**：模型對巢狀 object 與 enum 耐受度低，schema 手寫成扁平 `string` / `number` / `boolean`。
-- **GUI 阻塞**：GUI 開著 modal dialog 時工具會卡住，靠 `Event.wait` 逾時回錯（60 s）；HTTP 本身已在 worker thread。同一個 GUI 的 GUI thread 仍序列化，>8 個待處理呼叫回 `server busy`。
-- **`logplot.exe` / `logcsv.exe` 不能當 client**：兩者與 `_software/PyStand-v1.1.5-exe.zip` 的 `PyStand-x64-GUI/PyStand.exe` 位元組相同；PyStand GUI 版在跑 `logplot.py` 前 `AttachConsole` + `freopen("CONOUT$")`，並在 Python 端把 `sys.stdout` 設成 `CONOUT$`，所以 pipe／`> out.json`／agent 捕捉一律是 **0 bytes**（實測 `status` exit code 正確但 stdout+stderr 空、`--help` 空）；attach 不到 console 時輸出進 NUL、例外改跳 MessageBox。要單一 exe，得改用 zip 內的 `PyStand-x64-CLI/PyStand.exe`（已實測 pipe 正常），代價是雙擊 GUI 時多一個 console 視窗。另：本 repo 的 `logplot.bat` / `logcsv.bat` 已移除（git index 為 staged deletion）；部署的 `D:\log_tools\logplot.py` 已含 MCP（實測 `status` 可用）。
+- **GUI 阻塞**：GUI 開著 modal dialog 時工具會卡住，靠 `Event.wait` 逾時回錯（60 s）；HTTP 本身已在 worker thread。同一個 GUI 的 GUI thread 仍序列化（並行度 1），而 `server busy` 的守門檻只數「**排隊中**的呼叫」（`MCP_MAX_PENDING_CALLS` = 8）：實測 40 個快速的 `find_changes` 全檔併發**全部成功**（2.5 s 跑完，因為單次只有 ~0.06 s、佇列沒堆起來），要觸發得靠慢呼叫（大 `load_files`、重窗、modal dialog 佔住 GUI thread）。所以「≤8」是安全預設，不是硬牆。
+- **`logplot.exe` / `logcsv.exe` 不能當 client**：兩者與 `_software/PyStand-v1.1.5-exe.zip` 的 `PyStand-x64-GUI/PyStand.exe` 位元組相同；PyStand GUI 版在跑 `logplot.py` 前 `AttachConsole` + `freopen("CONOUT$")`，並在 Python 端把 `sys.stdout` 設成 `CONOUT$`，所以 pipe／`> out.json`／agent 捕捉一律是 **0 bytes**（實測 `status` exit code 正確但 stdout+stderr 空、`--help` 空）；attach 不到 console 時輸出進 NUL、例外改跳 MessageBox。要單一 exe，得改用 zip 內的 `PyStand-x64-CLI/PyStand.exe`（已實測 pipe 正常），代價是雙擊 GUI 時多一個 console 視窗。另：本 repo 與 `D:\log_tools` 都已無 `logplot.bat` / `logcsv.bat`（刪除已隨 commit `update.` 進歷史，全機掃過只剩 `clean_cache.bat` / `db2zst.bat` 之類的維運用批次檔）；部署的 `D:\log_tools\logplot.py` 已含 MCP（實測 `status` 可用）。
 - **omp 會改寫字串參數**：送出前把字串值中「像內部 URL」的（含 `local://`、file-backed 內部 URL）換成實際檔案路徑，參數驗證要以改寫後的 payload 為準；另 `i` 欄位會被剝除。
 - **埠衝突**：第二個實例 bind 失敗只印 `[mcp] could not listen on 127.0.0.1:8790`，程式照常運作，不影響正在跑的那個。
 - **強制終止留探索檔**：非正常關閉會留下探索檔（只在 `closeEvent` 刪除）；客戶端以 `discovery_stale: true` 辨識，`start` 會覆蓋。探索檔與 launch log 的路徑由 client 的 `discovery_file` / `launch_log` 欄位為準（`tempfile.gettempdir()` 找不到可用 temp dir 時會回退到行程的 cwd，實測可能落在 `<log_tools>`）。

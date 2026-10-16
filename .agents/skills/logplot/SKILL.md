@@ -72,9 +72,10 @@ the bash form — for cmd.exe swap the slashes, for PowerShell add `&`.
   attached the output goes to NUL while exceptions surface as a MessageBox instead of a
   traceback. Use the runtime interpreter above; the exes are how the user launches the
   GUI.
-- Do not use `logplot.bat` if the deployment has one: it ends in `pause`, which blocks a
-  non-interactive shell, and it runs under `uv run`, which may resolve a different
-  interpreter than the deployed runtime.
+- If the deployment still has a `.bat` wrapper (older ones shipped `logplot.bat`), do not
+  use it: those end in `pause` — which blocks a non-interactive shell — and run under
+  `uv run`, which may resolve a different interpreter than the deployed runtime. The
+  current deployment has none; call the runtime interpreter directly.
 - If `<log_tools>\runtime\python.exe` is missing, stop and ask the user for their `log_tools`
   directory. Diagnose before falling back: `py -3 -c "import sys; print(sys.executable)"`
   and `where python` tell you whether PATH has a real interpreter or only the stub — report
@@ -155,6 +156,10 @@ echo '{"column": "mpc_ctrl_mode", "center": 1767224240, "span": 300}' | "<log_to
   single-file reply; with several, the reply carries a per-file list (`get_window` entries
   are bit-for-bit the single-file reply, and a file missing the column carries an error
   entry instead of failing the call). A unique basename also works.
+- To see what a text column contains without guessing a pattern, search for everything:
+  `call find_text '{"pattern": ".", "regex": true, "columns": ["alarm_data"]}'` answers
+  with the distinct values (and their counts) in the window — measured on a full hour of
+  `alarm_data`: 14 hits, 2 distinct values.
 
 ### Minimal calls and which parameters are required
 
@@ -165,11 +170,11 @@ tool:
 |---|---|---|
 | `load_files` | `paths` | `call load_files '{"paths": ["…"]}'` |
 | `find_changes` | nothing — `t1` / `t2` default to the file's own first / last sample (whole file); `kind` (`analog` / `enum` / `text`, as `list_series` reports it) and `prefix` narrow the screen and the unchanged count with it | `call find_changes` |
-| `get_window` | `t1` / `t2` in the schema, plus `column` or `columns` (checked at call time); `mode: "summary"` also needs `group_by`, `mode: "aggregate"` needs `every` | `call get_window '{"column": "mpc_ctrl_mode", "t1": …, "t2": …}'` |
+| `get_window` | nothing in the schema — the handler wants a window (`t1`/`t2` or `center`/`span`) and `column` or `columns`; `mode: "summary"` also needs `group_by`, `mode: "aggregate"` needs `every` | `call get_window '{"column": "mpc_ctrl_mode", "t1": …, "t2": …}'` |
 | `find_text` | `pattern` (`t1` / `t2` optional) | `call find_text '{"pattern": "Halt"}'` |
 | `list_files`, `get_view_range`, `screenshot_plot` | nothing | `call list_files` |
 | `list_series` | nothing (`file` optional) | `call list_series` |
-| `zoom_to`, `measure_delta` | `t1`, `t2` | `call zoom_to '{"t1": …, "t2": …}'` |
+| `zoom_to`, `measure_delta` | a window (`t1`/`t2` or `center`/`span`) | `call zoom_to '{"t1": …, "t2": …}'` |
 | `highlight_range` | `ranges` | `call highlight_range '{"ranges": [[t1, t2, "label"]]}'` |
 | `set_timezone` | `offset` (`-12`…`+12`) | `call set_timezone '{"offset": 8}'` |
 | `plot_series`, `unplot_series` | `column` or `columns` (checked at call time) | `call plot_series '{"column": "mpc_ctrl_mode"}'` |
@@ -184,10 +189,10 @@ A window can be given two ways, in every tool that takes one: `t1`/`t2`, or the 
 `center`/`span` ("the ten minutes around this moment") — same thing said differently, never
 mixed in one call.
 
-Every tool that reports a time back — `get_window`, `find_changes`, `find_text`,
+Every tool that answers over a *window* — `get_window`, `find_changes`, `find_text`,
 `search_text`, `zoom_to`, `highlight_range`, `measure_delta`, `get_view_range` — takes
-`time_format: "iso"` and then answers with the instance's offset. Inputs accept ISO 8601
-either way.
+`time_format: "iso"` and then answers with the instance's offset; inputs accept ISO 8601
+either way. `list_files` is the exception: its `start` / `end` are Unix seconds only.
 
 ### PowerShell: pass JSON as a file, not inline
 
@@ -261,7 +266,9 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 - **Structure, not semantics.** The server reports facts about the data (values, distinct
   counts, change positions, sampling, ranges) and never claims what a value *means*.
   `12`, `AI_W1`, `95.5` or an `alarm_data` string stay uninterpreted: the meaning comes
-  from the user, from a loaded SignalList, or from correlating signals.
+  from the user, from correlating signals, or from the vendor's SignalList CSV the user
+  may keep next to the logs — **no tool loads a SignalList**, so read it yourself (or ask
+  which file it is) before mapping a code to a name.
 - **Do not decode payload grammars yourself** into the reply as if the server said it.
   If you infer something (for example what an alarm string denotes), label it as your
   inference, not the tool's output.
@@ -273,8 +280,12 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
   a Qt colour name / `#rrggbb` as the fourth item. A band too short to see at the current
   zoom also gets a dashed marker line at its centre (`marker: true` in the reply) — say so
   in the reply text you write, because a 0.5 s band is still sub-pixel at some zooms.
-- **Backpressure**: the GUI thread serves one tool call at a time and rejects the 9th
-  queued call with `server busy`. Send fewer calls at once (≤8, ideally fewer) and retry.
+- **Backpressure**: the GUI thread runs one tool call at a time, and a call that finds
+  **8 others already waiting** is refused with `server busy: … send fewer at a time and
+  retry`. The guard counts *waiting* calls, not calls per second: a burst of 40 quick
+  reads all went through (measured, 2.5 s wall), while slow calls (a big `load_files`, a
+  heavy window, a modal dialog holding the thread) queue up and start getting refused.
+  Keep bursts to ≤8 and retry what comes back busy.
 - **Destructive operations do not exist** (no delete, no save/load state, no script
   update). Do not promise them.
 
@@ -325,7 +336,7 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 | `cannot reach http://127.0.0.1:8790/mcp` | GUI not running → `start`, or the user's instance uses another port → `status` / `--url` |
 | `401 unauthorized` | Instance requires a token: set `LOGPLOT_MCP_TOKEN` (ask the user; never read the discovery file for it — the token is deliberately not in there) |
 | A reply or a `batch` line came back cut off / `read` shows it ending mid-JSON | The reply outgrew the transport → `call … --out FILE` or `batch --out-dir DIR`, then read the file |
-| `server busy: ... waiting for the GUI thread` | >8 concurrent calls → send fewer, retry |
-| A call hangs > 60 s | A modal dialog is open in the GUI, or a big `.zst` is still parsing; the server reports its own 60 s timeout, so raise `--timeout` above it rather than expecting a fast retry |
+| `server busy: ... waiting for the GUI thread` | 8 calls are already queued behind the GUI thread (slow calls queue; quick ones rarely do) → send fewer, retry the rest |
+| A call hangs, then fails after ~60 s | The server waits 60 s for the GUI thread and then answers with its own error (`is a modal dialog open?` is the tell): close the dialog, or wait for a big `.zst` to finish loading. The client's own `--timeout` already sits above the server's, so raising it only helps when a *single* call legitimately runs longer |
 | `discovery_stale: true` | The GUI was force-killed; the stale file is harmless, `start` will overwrite it |
 | `logplot-mcp.json` / `logplot-mcp-launch.log` appear in `<log_tools>` instead of `%TEMP%` | Python's `tempfile.gettempdir()` found no usable temp directory and fell back to the process's current directory (the GUI that `start` launches runs with cwd `<log_tools>`). Harmless: the path in `discovery_file` is what both sides use — leave the file alone while a GUI is running |
