@@ -144,7 +144,7 @@ flowchart LR
 | N17 | `get_window` 支援 `center` + `span` | 「事件前後 N 分鐘」是目前最高頻讀法，現都要先手算 t1 / t2 |
 | N9 | `call` 支援 stdin 與 JSON 錯誤提示 | `batch` 吃 stdin JSONL、`call` 只吃 `@file`，不一致 → `call` 加 `-` 讀 stdin；JSON 解析失敗時提示 PowerShell 引號問題（現只回 `arguments are not valid JSON`） |
 | W2 殘項 | `list_series` 補 `kind_reason` | `distinct=N` / 門檻說明（`kind` 解耦本身已完成） |
-| R4 | 單調計數器降採樣 | `t_play` / `t_elapsed` 這類計數器窄窗仍逐點回，缺「只回折點」的模式 |
+| R4 | 單調計數器缺「只回折點」模式 — **已評估（2026-10-16），未實作** | **不是錯誤，但超過段預算的窗內確有資訊缺口。** 實測 105 檔 `mpc_ctrl_t_play`、1 h 窗（pandas 獨立算出真有 3 次 reset：`>0 → 0` @ 1767224212.921 / 4240.308 / 4421.972）：預設 `segments`、`transitions`、以及 `max_points=5000` **全部落 `dense`**，而 `dense` 的 `extremes.min` 指向窗內第一筆樣本（停止中的計數器多數時間就是 0）→ **3 次 reset 一次都看不到**；`distinct=8017` 只透露「這是一條斜坡」。`aggregate(every=30)`（120 桶 / 8.4 KB；`every=10` 則是 361 桶 / 25 KB）才把 reset 定位到桶級，但要呼叫端自己挑 `every` 並讀 min/last 的組合（`every` 選太小會被拒並附最小可行值：整檔 `every=10` 需要 5488 桶 > 500，訊息回 `use every >= 155`）。段數與體積本身不是問題：10 s → 53 段 / 1.7 KB、60 s → 294 段 / 7.8 KB，預算約在 50–60 s 就介入，`--out` 也能承接 15 min / 51 KB 的回覆。**建議的最小修法**：加 `mode="turns"`（結構上只回變化方向反轉的點；對計數器即 ramp 的起訖，1 h 窗約 6–8 列），退一步則是讓 `dense` 的數值摘要附「下降次數 + 前幾次下降的時間」，兩者都不需要引入語意 |
 
 ### G. 架構（需決議）
 
