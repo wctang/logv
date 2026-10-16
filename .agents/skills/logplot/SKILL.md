@@ -139,9 +139,15 @@ is running.
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call find_changes '{"t1": 1767224240, "t2": 1767224600}'
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window @window.json
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" --compact call get_window '{"column": "mpc_ctrl_mode", "t1": "...", "t2": "...", "time_format": "iso"}'
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window @window.json --out C:\temp\window.json
 ```
 
 - stdout is the tool's JSON payload; a tool error exits 1 with the message on stderr.
+- **Large replies: use `--out FILE`.** The reply goes to `FILE` and stdout carries only a
+  stub `{tool, ok, rows, file, bytes}` — a 334-row `transitions` reply is ~19 KB, and
+  stdout truncates long before that. Then `read` the file (or `grep` it) instead of asking
+  for a smaller window. `rows` is the length of the reply's longest top-level list, so the
+  stub alone usually says what you need.
 - Times are Unix seconds (float) or ISO 8601; `{"time_format": "iso"}` makes the reply
   ISO with the instance's offset. `t ≥ 1e11` is read as nanoseconds.
 - `file` may be omitted in the read and view tools: with one loaded file you get the
@@ -213,7 +219,20 @@ off the command line:
 cmd.exe: `"<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" batch < calls.jsonl`.
 
 Each output line is `{"tool": .., "ok": true, "result": ..}` or
-`{"tool": .., "ok": false, "error": ".."}`. "The same signal across N loaded files" does
+`{"tool": .., "ok": false, "error": ".."}`. **When one line would be tens of KB, add
+`--out-dir DIR`**: every reply is written to `DIR/NNNN-<tool>.json` (failed calls get a
+`.error.json` suffix; `DIR` is created if missing) and stdout carries one stub per call —
+`{tool, ok, rows, file, bytes}` — so nothing is truncated and each result can be read
+separately:
+
+```bash
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" batch --out-dir C:\temp\batch <<'JSONL'
+{"tool": "get_window", "args": {"column": "mpc_ctrl_mode", "t1": 1767224200, "t2": 1767224500, "mode": "transitions", "max_points": 5000}}
+JSONL
+```
+
+Each spilled file holds exactly the line stdout would have carried (`{tool, ok, result}`),
+so reading it needs no extra parsing. "The same signal across N loaded files" does
 not need N calls: omit `file` in `get_window` to get one per-file entry each, or add
 `"fleet": true` (one `column`, modes `segments`/`transitions`) to cluster that signal's
 runs across the files by value and start time — each `fleet` row is
@@ -268,6 +287,7 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 | `logplot.py not found at ...` from `start` | `--logplot-dir` / `$LOGPLOT_DIR` does not hold `logplot.py` → point it at `<log_tools>` |
 | `cannot reach http://127.0.0.1:8790/mcp` | GUI not running → `start`, or the user's instance uses another port → `status` / `--url` |
 | `401 unauthorized` | Instance requires a token: set `LOGPLOT_MCP_TOKEN` (ask the user; never read the discovery file for it — the token is deliberately not in there) |
+| A reply or a `batch` line came back cut off / `read` shows it ending mid-JSON | The reply outgrew the transport → `call … --out FILE` or `batch --out-dir DIR`, then read the file |
 | `server busy: ... waiting for the GUI thread` | >8 concurrent calls → send fewer, retry |
 | A call hangs > 60 s | A modal dialog is open in the GUI, or a big `.zst` is still parsing; the server reports its own 60 s timeout, so raise `--timeout` above it rather than expecting a fast retry |
 | `discovery_stale: true` | The GUI was force-killed; the stale file is harmless, `start` will overwrite it |

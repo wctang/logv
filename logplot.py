@@ -202,11 +202,47 @@ def parse_arguments(raw):
     return parsed
 
 
+def _result_rows(result):
+    """How many rows a reply carries: its longest top-level list, else None."""
+    if isinstance(result, dict):
+        lengths = [len(value) for value in result.values() if isinstance(value, list)]
+        return max(lengths) if lengths else None
+    return len(result) if isinstance(result, list) else None
+
+
+def _result_name(index, record):
+    """0001-get_window.json, or 0007-get_window.error.json for a failed call."""
+    tool = re.sub(r"[^0-9A-Za-z._-]+", "_", record["tool"] or "line")
+    return f"{index:04d}-{tool}{'' if record['ok'] else '.error'}.json"
+
+
+def _spill_result(path, payload, compact):
+    """Write one reply to `path`; return the file part of the stdout stub."""
+    text = json.dumps(payload, ensure_ascii=False, indent=None if compact else 2)
+    path = pathlib.Path(path)
+    if path.parent != pathlib.Path(""):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return {"file": str(path.resolve()), "bytes": len(text.encode("utf-8"))}
+
+
 def cmd_call(args):
     client, _url = make_client(args)
     client.handshake()
-    result = client.call_tool(args.tool, parse_arguments(args.arguments))
-    print(json.dumps(result, ensure_ascii=False, indent=None if args.compact else 2))
+    try:
+        result = client.call_tool(args.tool, parse_arguments(args.arguments))
+    except ClientError as exc:
+        if args.out:
+            # Keep both channels: the stub says the call failed, stderr says why.
+            print(json.dumps({"tool": args.tool, "ok": False, "error": str(exc),
+                              "file": None}, ensure_ascii=False))
+        raise
+    if not args.out:
+        print(json.dumps(result, ensure_ascii=False, indent=None if args.compact else 2))
+        return 0
+    stub = {"tool": args.tool, "ok": True, "rows": _result_rows(result),
+            **_spill_result(args.out, result, args.compact)}
+    print(json.dumps(stub, ensure_ascii=False))
     return 0
 
 
@@ -215,6 +251,7 @@ def cmd_batch(args):
     client, _url = make_client(args)
     client.handshake()
     status = 0
+    written = 0
     for lineno, line in enumerate(sys.stdin, 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -235,8 +272,19 @@ def cmd_batch(args):
         except Exception as exc:  # bad JSONL line
             record = {"tool": None, "ok": False, "error": f"line {lineno}: {exc}"}
             status = 1
-        print(json.dumps(record, ensure_ascii=False, indent=None if args.compact else None),
-              flush=True)
+        if args.out_dir:
+            # A 150 KB reply does not survive the agent's stdout, so it goes to a file
+            # of its own and stdout carries only where it went.
+            written += 1
+            stub = {"tool": record["tool"], "ok": record["ok"],
+                    "rows": _result_rows(record.get("result")),
+                    **_spill_result(pathlib.Path(args.out_dir) / _result_name(written, record),
+                                    record, args.compact)}
+            if not record["ok"]:
+                stub["error"] = record["error"]
+            print(json.dumps(stub, ensure_ascii=False), flush=True)
+        else:
+            print(json.dumps(record, ensure_ascii=False, indent=None), flush=True)
     return status
 
 
@@ -321,8 +369,14 @@ def build_parser():
     call.add_argument("tool")
     call.add_argument("arguments", nargs="?",
                       help="JSON object, or @file holding one (default: {})")
+    call.add_argument("--out", metavar="FILE",
+                      help="write the reply to FILE and print only a stub "
+                           "{tool, ok, rows, file, bytes} instead (replies too big for stdout)")
 
-    sub.add_parser("batch", help="JSONL on stdin: {\"tool\":..,\"args\":..} per line")
+    batch = sub.add_parser("batch", help="JSONL on stdin: {\"tool\":..,\"args\":..} per line")
+    batch.add_argument("--out-dir", metavar="DIR",
+                       help="write each reply to DIR/NNNN-<tool>.json and print one stub line "
+                            "per call ({tool, ok, rows, file, bytes}); DIR is created if missing")
 
     start = sub.add_parser("start", help="start the GUI if the endpoint is down")
     start.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -357,7 +411,7 @@ def mcp_client_main(argv=None):
 
 def _is_mcp_client_command(argv):
     commands = {"status", "tools", "call", "batch", "start"}
-    options_with_values = {"--url", "--token", "--timeout"}
+    options_with_values = {"--url", "--token", "--timeout", "--out", "--out-dir"}
     index = 0
     while index < len(argv):
         argument = argv[index]

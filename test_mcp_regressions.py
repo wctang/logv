@@ -4,13 +4,15 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
-from logplot import McpBridge, McpHttpServer, _fleet_rows, MCP_MAX_REQUEST_BYTES
+from logplot import (McpBridge, McpHttpServer, _fleet_rows, _result_name, _result_rows,
+                     _spill_result, MCP_MAX_REQUEST_BYTES)
 
 
 class _WindowReader:
@@ -84,6 +86,41 @@ class _ChangesReader:
             series={("a.csv", "counter"): kind("analog"), ("a.csv", "flag"): kind("enum"),
                     ("a.csv", "state"): kind("enum"), ("b.csv", "counter"): kind("analog")},
             x_axis=types.SimpleNamespace(utcOffset=0))
+
+
+class ClientSpill(unittest.TestCase):
+    def test_result_rows_counts_the_longest_list(self):
+        self.assertEqual(_result_rows({"files": [1, 2, 3], "segments": [[1, 2]]}), 3)
+        self.assertEqual(_result_rows({"samples": 328746}), None)
+        self.assertEqual(_result_rows([]), 0)
+        self.assertEqual(_result_rows("halt"), None)
+
+    def test_result_name_is_stable_and_marks_errors(self):
+        self.assertEqual(_result_name(1, {"tool": "get_window", "ok": True}),
+                         "0001-get_window.json")
+        self.assertEqual(_result_name(1200, {"tool": "get_window", "ok": False}),
+                         "1200-get_window.error.json")
+        self.assertEqual(_result_name(2, {"tool": "a/b c", "ok": True}), "0002-a_b_c.json")
+        self.assertEqual(_result_name(3, {"tool": None, "ok": False}), "0003-line.error.json")
+
+    def test_spill_writes_the_payload_and_reports_its_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = os.path.join(tmp, "deep", "dir", "reply.json")
+            stub = _spill_result(nested, {"segments": [[1, "halt"]]}, compact=False)
+            self.assertTrue(os.path.isabs(stub["file"]))
+            # Same file: the checkout may be reached through a junction, so the reported
+            # path is the resolved one, not the literal string passed in.
+            self.assertTrue(os.path.samefile(stub["file"], nested))
+            with open(nested, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertEqual(json.loads(text), {"segments": [[1, "halt"]]})
+            self.assertEqual(stub["bytes"], len(text.encode("utf-8")))
+            self.assertIn("\n  ", text)                      # pretty by default
+
+            compact = _spill_result(os.path.join(tmp, "c.json"), {"a": [1]}, compact=True)
+            with open(os.path.join(tmp, "c.json"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), '{"a": [1]}')
+            self.assertEqual(compact["bytes"], len(b'{"a": [1]}'))
 
 
 class McpRegressions(unittest.TestCase):

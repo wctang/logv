@@ -23,6 +23,7 @@
 | headless / stdio 模式 | **不做**（2026-10-08 決定，2026-10-15 覆核維持） | 需求是驅動 GUI，不是無頭批次；是否翻盤見 R2 |
 | agent 端接入 | **workspace skill + `logplot.py` client**（取代舊的用戶層 `~/.omp/agent/mcp.json` 連線與獨立 `logplot_mcp.py` proxy） | omp 的 MCP 連線只在 session 啟動且沒有 lazy 模式，未連上過的 HTTP server 不再被探測（GUI 沒開時工具不存在）；client 是 per-call、零依賴、跨 agent，server 端零改動 |
 | client 執行方式 | **一律用 `<log_tools>\runtime\python.exe`**，不用 PATH `python`，不用 `logplot.exe` | Windows 的 PATH `python` 常是 Store 空殼（exit 9009 無訊息）；`logplot.exe` / `logcsv.exe` 是 PyStand **GUI** 版 launcher，會把 stdout/stderr 綁到 `CONOUT$`，pipe／重導向一律 0 bytes（見「風險」） |
+| 大結果的傳遞 | client 端落檔：`call --out FILE`、`batch --out-dir DIR`，stdout 只回 stub `{tool, ok, rows, file, bytes}`；**不做 server 端 `max_items` / `offset` 分頁** | 截斷發生在 agent 的 stdout 傳輸，不是回應本身；落檔一次解決 `call` 與 `batch`。server 端分頁要為每個工具定義「哪個鍵、怎麼續傳」的語意，成本高且無實證需求（N6 的另一條路） |
 | 已放棄路線 | UI 內建對話 agent（openai SDK + `QDockWidget` + 本機 llama.cpp） | 需在 UI 養對話框、管 key、加依賴；MCP 路線同樣能達到目的且零依賴 |
 
 ## 既有程式碼的硬限制
@@ -57,7 +58,7 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界，以及 client 落檔（`_result_name` / `_result_rows` / `_spill_result` 的檔名、stub 與位元組數）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」。
 
 ## 工具清單（16 項，全部上線）
 
@@ -125,8 +126,6 @@ flowchart LR
 | # | 項目 | 說明 |
 |---|---|---|
 | ★N5 | 長文字欄位的 token / diff 模式 | `alarm_data` 的 `transitions` 每次回完整前後字串且為累積式，輸出巨大 → `diff`（只回新增 / 移除的 token）或依括號群組的結構性 `tokens`。**只做字串分段、不解讀語意**（與 R1 對齊） |
-| ★N13 | `batch --out-dir DIR`（N6 的具體化） | 單 batch 把 3 支 `transitions` 放同一呼叫時，單一 JSONL 行約 150 KB，被 stdout 傳輸截斷 → 每個結果寫獨立檔，stdout 只打 stub `{tool, ok, rows, file}` |
-| N6 | 輸出分頁或寫檔 | 大結果被截斷只能自行導向檔案：加 `max_items` / `offset`，或 client `--out file`（與 N13 並行做） |
 | N14 | `find_changes` 補 `sample_start` / `sample_end` | per-file 目前只回 `samples`（`logplot.py:3669`）；`get_window` 已回兩者（`:3899`）。做密度 / gap 二分定位時每步可省一次 `get_window` |
 
 ### D. 語意對映（需決議）
