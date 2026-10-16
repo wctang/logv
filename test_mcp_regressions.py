@@ -12,7 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
 from logplot import (McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS, MCP_MAX_REQUEST_BYTES,
-                     _fleet_rows, _result_name, _result_rows, _spill_result)
+                     _fleet_rows, _result_name, _result_rows, _spill_result, _step_direction,
+                     _turn_rows)
 
 
 class _WindowReader:
@@ -248,6 +249,41 @@ class GuiToolReplies(unittest.TestCase):
                          [(10.0, 20.0), (30.0, 31.0)])
         self.assertFalse(McpBridge._tool_highlight_range(
             bridge, {"ranges": [[10, 20]]})["appended"])
+
+
+class TurnRows(unittest.TestCase):
+    def rows(self, values):
+        return _turn_rows(list(range(len(values))), values)
+
+    def test_step_direction_is_none_for_uncomparable_values(self):
+        self.assertEqual([_step_direction(a, b) for a, b in
+                          [(1, 2), (2, 1), (2, 2), (1, None), (None, 1), ("a", "b"), (5, "x")]],
+                         [1, -1, 0, None, None, None, None])
+        self.assertIsNone(_step_direction(float("nan"), 1.0))
+        self.assertIsNone(_step_direction(1.0, float("nan")))
+
+    def test_ramps_keep_their_turning_points(self):
+        self.assertEqual(self.rows([0, 1, 2, 3, 2, 1, 0]),
+                         [(0, 0), (3, 3), (6, 0)])
+        self.assertEqual(self.rows([0, 1, 2, 3]), [(0, 0), (3, 3)])          # monotone
+        self.assertEqual(self.rows([5, 5, 5, 5]), [(0, 5), (3, 5)])          # a plateau
+        self.assertEqual(self.rows([1, 2, 2, 1]), [(0, 1), (2, 2), (3, 1)])  # plateau peak: the
+                                                                            # last sample before the fall
+
+    def test_counter_shape_comes_back_as_a_handful_of_rows(self):
+        ramp_up = list(range(0, 1000))
+        values = [50] + ramp_up + [0] * 500 + ramp_up + [0] * 500
+        rows = self.rows(values)
+        self.assertEqual([v for _t, v in rows], [50, 0, 999, 0, 999, 0])
+        self.assertEqual(len(rows), 6)
+
+    def test_blanks_are_boundaries_and_do_not_invent_turns(self):
+        self.assertEqual(self.rows([0, 1, None, 2, 3]),
+                         [(0, 0), (1, 1), (2, None), (4, 3)])
+        self.assertEqual(self.rows([0, None, 0]), [(0, 0), (1, None), (2, 0)])
+        self.assertEqual(self.rows([None, None]), [(0, None), (1, None)])
+        self.assertEqual(self.rows([7]), [(0, 7)])
+        self.assertEqual(self.rows([1, 2, 3, "x"]), [(0, 1), (2, 3), (3, "x")])
 
 
 class McpRegressions(unittest.TestCase):

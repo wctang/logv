@@ -2975,6 +2975,50 @@ def _drop_short_runs(times, min_duration, end):
     return np.array(keep, dtype=int)
 
 
+def _step_direction(previous, current):
+    """-1, 0 or +1 for one step, or None when either end is blank (so the step is unknown)."""
+    try:
+        previous, current = float(previous), float(current)
+    except (TypeError, ValueError):
+        return None
+    if previous != previous or current != current:       # NaN on either side
+        return None
+    if current > previous:
+        return 1
+    return 0 if current == previous else -1
+
+
+def _turn_rows(times, values):
+    """The changes where the direction of change reverses, plus the two window ends.
+
+    Structure, not semantics: a value that keeps rising (or falling, or standing still)
+    contributes only its ends, while the point where it turns around does come back. A blank
+    sample is a boundary in its own right because the direction across it is unknown, and a
+    plateau neither turns nor erases the direction it follows. So a monotone counter over an
+    hour comes back as a handful of rows instead of one per sample.
+    """
+    count = len(times)
+    if count <= 2:
+        return [(float(times[i]), values[i]) for i in range(count)]
+    kept = [0]
+    direction = None
+    for i in range(count - 1):
+        step = _step_direction(values[i], values[i + 1])
+        if step is None:
+            if kept[-1] != i:
+                kept.append(i)
+            direction = None
+        elif step == 0:
+            continue
+        else:
+            if direction is not None and step != direction and kept[-1] != i:
+                kept.append(i)          # the value at i is where it turned around
+            direction = step
+    if kept[-1] != count - 1:
+        kept.append(count - 1)
+    return [(float(times[i]), values[i]) for i in kept]
+
+
 def _merge_equal_runs(times, values):
     """Drop runs whose value repeats the previous one (only possible after a debounce)."""
     if len(times) < 2:
@@ -3202,7 +3246,10 @@ class McpBridge(QObject):
             "with how often it happened and how long it was held (min/median/max), group_by "
             "'value' one row per value with how often and how long it was held. mode "
             "'aggregate' buckets the samples by every=N seconds and reports the requested "
-            "aggregates per bucket. mode 'snapshot' answers a single instant instead: the last "
+            "aggregates per bucket. mode 'turns' keeps only the changes where the signal turned "
+            "around ([time, value, seconds since the previous turn]), so a monotone counter "
+            "comes back as its ramp ends and resets instead of one row per sample. mode "
+            "'snapshot' answers a single instant instead: the last "
             "sample at or before t2, which is what t1 == t2 means and is the default then. "
             "Pass 'columns' to read several signals in one call. min_duration drops runs shorter "
             "than N seconds and drop_dominant keeps only the runs that are not the value holding "
@@ -3245,8 +3292,11 @@ class McpBridge(QObject):
                                                   f"max {MCP_WINDOW_POINT_CAP}. Caps group rows in "
                                                   f"'summary' and buckets in 'aggregate'."},
                     "mode": {"type": "string",
-                             "description": "'segments' (default), 'transitions', 'summary', "
-                                            "'aggregate' or 'snapshot'."},
+                             "description": "'segments' (default), 'transitions', 'turns', "
+                                            "'summary', 'aggregate' or 'snapshot'. 'turns' keeps "
+                                            "only the changes where the signal turned around "
+                                            "(a monotone ramp keeps its two ends), which is how "
+                                            "a counter fits in a handful of rows."},
                     "group_by": {"type": "string",
                                  "description": "'transition' or 'value', required by mode "
                                                 "'summary' and only used there."},
@@ -3960,8 +4010,8 @@ class McpBridge(QObject):
         mode = args.get("mode")
         if mode is None:
             mode = "snapshot" if t1 == t2 else "segments"   # one instant is a snapshot
-        if mode not in ("segments", "transitions", "summary", "aggregate", "snapshot"):
-            raise ValueError("'mode' must be 'segments', 'transitions', 'summary', "
+        if mode not in ("segments", "transitions", "turns", "summary", "aggregate", "snapshot"):
+            raise ValueError("'mode' must be 'segments', 'transitions', 'turns', 'summary', "
                              "'aggregate' or 'snapshot'")
 
         group_by = args.get("group_by")
@@ -4072,6 +4122,23 @@ class McpBridge(QObject):
                 out["dominant"] = dominant
                 out["deviations"] = deviations
                 return out
+
+        if mode == "turns":
+            if values.dtype.kind in "OUS":
+                raise ValueError(f"'turns' needs a signal that goes up and down; "
+                                 f"'{column}' holds text")
+            # The budget applies to the rows this mode returns, not to the change list it
+            # reads: a monotone counter has 10 000 changes and 6 turns.
+            rows = _turn_rows(times, seg_values)
+            if len(rows) > opts["max_points"]:
+                return self._dense_window(out, values, index, times, fmt)
+            out["mode"] = "turns"
+            out["changed_samples"] = int(len(times) - 1)
+            out["turns"] = int(max(len(rows) - 2, 0))
+            out["points"] = [[fmt(t), _json_value(v),
+                              None if i == 0 else round(float(t - rows[i - 1][0]), 6)]
+                             for i, (t, v) in enumerate(rows)]
+            return out
 
         if len(times) > opts["max_points"]:
             return self._dense_window(out, values, index, times, fmt)

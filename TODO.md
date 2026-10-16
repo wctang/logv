@@ -58,7 +58,7 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result` 的檔名、stub 與位元組數），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result` 的檔名、stub 與位元組數），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（16 項，全部上線）
 
@@ -68,7 +68,7 @@ flowchart LR
 | `list_files()` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
 | `list_series(file?, detail?)` | `dataframes` + `series` + `active_text_series`；`kinds` / `plotted` / `labels` / `text_tracked`，`values`（enum 值清單）、多檔 `same_as` 去重、`kind_conflicts`；`detail=true` 另附 `facts`（`distinct` / `changes` / `constant` / `duplicate_of` / `same_timing_as` / `value_pairs`） | ✅ |
 | `find_changes(file?, t1?, t2?, kind?, prefix?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數；`t1` / `t2` 省略＝該檔自己的取樣範圍（全檔），每檔回報 `t1` / `t2` / `samples`；`kind` / `prefix` 過濾，未變動計數一併限定在過濾內 | ✅ |
-| `get_window(file?, column?, columns?, t1, t2, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 五種可指定模式（`segments` / `transitions` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
+| `get_window(file?, column?, columns?, t1, t2, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 六種可指定模式（`segments` / `transitions` / `turns` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
 | `find_text(pattern, regex?, ignore_case?, file?, columns?, t1?, t2?, limit?, time_format?)` | 對窗內去重後的字串值比對；回每欄命中數 / 去重命中值 / 前 N 筆 `[t, file, column, value]` | ✅ |
 | `search_text(q, limit?, time_format?)` | `search_input.setText` + `search_global_text()`（驅動 GUI 搜尋表，`q` 是 regex） | ✅ |
 | `get_view_range(time_format?)` | `main_vb.viewRange()`（唯讀；`main` + `right` 的 x / y） | ✅ |
@@ -90,8 +90,8 @@ flowchart LR
 - `kinds` 是 viewer 自己的繪圖分類，由 `SeriesState.kind` 單一來源計算並記憶：`enum`（右軸車道，distinct 少）／`analog`（主軸）／`text`（自由文字，只追蹤不畫）。門檻為 `STRING_TEXT_THRESHOLD`(15) 與 `NUMERIC_ENUM_THRESHOLD`(3)。
 - **時間視窗表示法（`find_changes` / `get_window` 共用）**：變化清單 `segments: [[t, value], …]`，值的有效範圍**到下一段為止**（最後一段到 `t2`，`t2` 超過資料末筆時夾限到資料末筆並標 `held_truncated`）。區間雙端閉區間。
 - **空白（NaN）對空白算「沒變」**：物件欄與數值欄都一樣；`_unchanged_mask()` 是唯一比較規則。輸出時 NaN 一律轉 `null`，payload 必為合法 JSON（不含 `NaN` 字面值）。
-- **五種可指定的 `mode`**：`segments`（預設）／`transitions`（`[t, from, to, held_seconds]`，起始狀態 `from` 為 `null`，**每段一列**故列數＝段數；`held_seconds` 屬**新值**）／`summary`（必須搭配 `group_by`：`transition` 或 `value`）／`aggregate`（必須搭配 `every` 秒與 `agg`，桶界線對齊 epoch，回 `buckets`）／`snapshot`（某一瞬間每欄最後一筆；`t1 == t2` 時的預設，明示的 `mode` 優先）。降級形態：`deviations`（`drop_dominant` 觸發，`[t_start, t_end, value]`）與 `dense`（超預算摘要，數值欄 distinct ≤ `MCP_MAX_DISTINCT_VALUES`(20) 時附 `values`）。
-- **預算規則**：任何形式裝不下 `max_points` 就轉 `dense`（預設 `MCP_MAX_WINDOW_POINTS`(500)、上限 `MCP_WINDOW_POINT_CAP`(5000)）。兩個例外：`summary` 限制群組列數並標 `groups_truncated`（`group_count` 永遠完整），`aggregate` 超預算回**參數錯誤並附最小可行的 `every`**（桶數由呼叫端決定，靜默截斷會藏掉該模式的意義）。
+- **六種可指定的 `mode`**：`segments`（預設）／`transitions`（`[t, from, to, held_seconds]`，起始狀態 `from` 為 `null`，**每段一列**故列數＝段數；`held_seconds` 屬**新值**）／`turns`（只回變化方向反轉的點：`[t, value, 距上一個折點的秒數]`，第一列 `null`；單調斜坡只留兩端、平台不製造折點、空白樣本是邊界，字串欄回錯。**結構性、無語意**：計數器的 ramp 起訖與歸零就是它的折點）／`summary`（必須搭配 `group_by`：`transition` 或 `value`）／`aggregate`（必須搭配 `every` 秒與 `agg`，桶界線對齊 epoch，回 `buckets`）／`snapshot`（某一瞬間每欄最後一筆；`t1 == t2` 時的預設，明示的 `mode` 優先）。降級形態：`deviations`（`drop_dominant` 觸發，`[t_start, t_end, value]`）與 `dense`（超預算摘要，數值欄 distinct ≤ `MCP_MAX_DISTINCT_VALUES`(20) 時附 `values`）。
+- **預算規則**：任何形式裝不下 `max_points` 就轉 `dense`（預設 `MCP_MAX_WINDOW_POINTS`(500)、上限 `MCP_WINDOW_POINT_CAP`(5000)）。三個例外：`summary` 限制群組列數並標 `groups_truncated`（`group_count` 永遠完整）；`aggregate` 超預算回**參數錯誤並附最小可行的 `every`**（桶數由呼叫端決定，靜默截斷會藏掉該模式的意義）；`turns` 先算折點才看預算（實測 1 h 窗的 `mpc_ctrl_t_play`：11 964 樣本 / 8 071 次變化 → **18 列 / 950 B**，三次歸零時間與 pandas 獨立計算逐毫秒相符；若折點本身超過 `max_points` 才轉 `dense`）。
 - **`min_duration`（去抖動）**：短於 N 秒的區段丟棄、由前一段延伸覆蓋，去抖後相鄰同值再合併，回報 `segments_before` 以示透明；**所有模式皆適用**。`drop_dominant` 只保留非最長值區間，僅 `segments` 適用。
 - **`window_too_small`**：窗內樣本數 < 2（含空窗、單樣本、`t1 == t2` 落在樣本旁）時附旗標；單樣本仍回該值。
 - **`find_changes` 的視窗與過濾**：`t1` / `t2` 省略＝該檔自己的 first / last sample（全檔）；`kind`（viewer 的分類，per file）與 `prefix`（欄名前綴）同時作用於 `series` 與 `unchanged_series`。`unchanged_series`（計數）永遠回；**名稱清單需 `include_unchanged: true`**（只在單一檔案時提供），並受 `limit` 上限。排序為變化次數遞減，同數時依 `file` / `column`。
@@ -144,7 +144,6 @@ flowchart LR
 | N17 | `get_window` 支援 `center` + `span` | 「事件前後 N 分鐘」是目前最高頻讀法，現都要先手算 t1 / t2 |
 | N9 | `call` 支援 stdin 與 JSON 錯誤提示 | `batch` 吃 stdin JSONL、`call` 只吃 `@file`，不一致 → `call` 加 `-` 讀 stdin；JSON 解析失敗時提示 PowerShell 引號問題（現只回 `arguments are not valid JSON`） |
 | W2 殘項 | `list_series` 補 `kind_reason` | `distinct=N` / 門檻說明（`kind` 解耦本身已完成） |
-| R4 | 單調計數器缺「只回折點」模式 — **已評估（2026-10-16），未實作** | **不是錯誤，但超過段預算的窗內確有資訊缺口。** 實測 105 檔 `mpc_ctrl_t_play`、1 h 窗（pandas 獨立算出真有 3 次 reset：`>0 → 0` @ 1767224212.921 / 4240.308 / 4421.972）：預設 `segments`、`transitions`、以及 `max_points=5000` **全部落 `dense`**，而 `dense` 的 `extremes.min` 指向窗內第一筆樣本（停止中的計數器多數時間就是 0）→ **3 次 reset 一次都看不到**；`distinct=8017` 只透露「這是一條斜坡」。`aggregate(every=30)`（120 桶 / 8.4 KB；`every=10` 則是 361 桶 / 25 KB）才把 reset 定位到桶級，但要呼叫端自己挑 `every` 並讀 min/last 的組合（`every` 選太小會被拒並附最小可行值：整檔 `every=10` 需要 5488 桶 > 500，訊息回 `use every >= 155`）。段數與體積本身不是問題：10 s → 53 段 / 1.7 KB、60 s → 294 段 / 7.8 KB，預算約在 50–60 s 就介入，`--out` 也能承接 15 min / 51 KB 的回覆。**建議的最小修法**：加 `mode="turns"`（結構上只回變化方向反轉的點；對計數器即 ramp 的起訖，1 h 窗約 6–8 列），退一步則是讓 `dense` 的數值摘要附「下降次數 + 前幾次下降的時間」，兩者都不需要引入語意 |
 
 ### G. 架構（需決議）
 

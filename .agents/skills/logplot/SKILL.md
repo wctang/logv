@@ -280,6 +280,11 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    the file has hundreds of signals.
 3. `get_window` with `mode: "transitions"` (state machines) or `mode: "summary"` +
    `group_by` (counts and durations per state/transition), `min_duration` to drop jitter.
+   For a signal that ramps — a counter, a position, a temperature — `mode: "turns"` keeps
+   only the points where it turned around (`[t, value, seconds since the previous turn]`),
+   so an hour of a counter is a handful of rows: the ramp ends and the resets, with the
+   exact times. Read `turns` first to see the shape, then `segments` on the stretch that
+   matters.
    Across several loaded files, omit `file` (per-file entries) or add `"fleet": true` to
    get one row per (value, start-time cluster) with `n_files` — "all N nodes halted at the
    same instant" comes back as a single row.
