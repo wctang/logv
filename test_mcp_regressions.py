@@ -11,8 +11,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
-from logplot import (McpBridge, McpHttpServer, _fleet_rows, _result_name, _result_rows,
-                     _spill_result, MCP_MAX_REQUEST_BYTES)
+from logplot import (McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS, MCP_MAX_REQUEST_BYTES,
+                     _fleet_rows, _result_name, _result_rows, _spill_result)
 
 
 class _WindowReader:
@@ -121,6 +121,133 @@ class ClientSpill(unittest.TestCase):
             with open(os.path.join(tmp, "c.json"), encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), '{"a": [1]}')
             self.assertEqual(compact["bytes"], len(b'{"a": [1]}'))
+
+
+class _GuiBridge:
+    """Just enough of McpBridge to run the view tools' argument and time handling.
+
+    The viewer is faked down to the two view boxes: `set_highlight_regions` records the
+    bands instead of drawing them (drawing is verified on screen, not here).
+    """
+    _window_args = McpBridge._window_args
+    _window_time = McpBridge._window_time
+    _time_formatter = McpBridge._time_formatter
+    _highlight_bands = McpBridge._highlight_bands
+    _visible_y_range = McpBridge._visible_y_range
+
+    class _ViewBox:
+        def __init__(self):
+            self.x_range = (0.0, 10.0)
+            self.y_range = (0.0, 1.0)
+
+        def viewRange(self):
+            return (self.x_range, self.y_range)
+
+        def setXRange(self, lo, hi, padding=None):
+            self.x_range = (float(lo), float(hi))
+
+        def setYRange(self, lo, hi, padding=None):
+            self.y_range = (float(lo), float(hi))
+
+    class _Line:
+        def __init__(self):
+            self.value = None
+
+        def setValue(self, value):
+            self.value = float(value)
+
+    class _Viewer:
+        def __init__(self, main_vb, second_vb):
+            self.main_vb = main_vb
+            self.second_vb = second_vb
+            self.series = {}
+            # utcOffset is seconds, negative east of UTC (see _viewer_tz).
+            self.x_axis = types.SimpleNamespace(utcOffset=-8 * 3600)
+            self.drawn = []
+            self.measure_mode = False
+            self.measure_line1 = _GuiBridge._Line()
+            self.measure_line2 = _GuiBridge._Line()
+            self.label_updates = 0
+
+        def set_highlight_regions(self, bands, append=False):
+            self.drawn.append((bands, append))
+            return [{"t1": a, "t2": b, "label": label, "color": color or "#ffa500",
+                     "marker": False} for a, b, label, color in bands]
+
+        def toggle_measure_mode(self, checked=None):
+            self.measure_mode = True if checked is None else bool(checked)
+
+        def update_measure_label(self):
+            self.label_updates += 1
+
+    def __init__(self):
+        self.main_vb = self._ViewBox()
+        self.second_vb = self._ViewBox()
+        self.viewer = self._Viewer(self.main_vb, self.second_vb)
+
+
+class GuiToolReplies(unittest.TestCase):
+    def test_view_tools_report_times_in_the_requested_format(self):
+        bridge = _GuiBridge()
+        window = {"t1": "2026-01-01T00:00:00+08:00", "t2": "2026-01-01T00:00:10+08:00"}
+        unix = McpBridge._tool_zoom_to(bridge, window)
+        self.assertEqual(unix["x"], [1767196800.0, 1767196810.0])
+        self.assertEqual(unix["tz"], "+08:00")
+
+        iso = McpBridge._tool_zoom_to(bridge, dict(window, time_format="iso"))
+        self.assertEqual(iso["x"], ["2026-01-01T00:00:00.000+08:00",
+                                    "2026-01-01T00:00:10.000+08:00"])
+        # get_view_range reads the live range, so it sees whatever zoom_to just set.
+        self.assertEqual(McpBridge._tool_get_view_range(bridge, {"time_format": "iso"})["main"]["x"],
+                         ["2026-01-01T00:00:00.000+08:00", "2026-01-01T00:00:10.000+08:00"])
+        bridge.main_vb.x_range = (0.0, 10.0)
+        self.assertEqual(McpBridge._tool_get_view_range(bridge, {"time_format": "iso"})["main"]["x"],
+                         ["1970-01-01T08:00:00.000+08:00", "1970-01-01T08:00:10.000+08:00"])
+        delta = McpBridge._tool_measure_delta(bridge, dict(window, time_format="iso"))
+        self.assertEqual((delta["t1"], delta["t2"], delta["delta_s"]),
+                         ("2026-01-01T00:00:00.000+08:00", "2026-01-01T00:00:10.000+08:00", 10.0))
+        self.assertEqual((delta["measure_mode"], delta["was_enabled"]), (True, False))
+        self.assertEqual((bridge.viewer.measure_line1.value, bridge.viewer.measure_line2.value),
+                         (1767196800.0, 1767196810.0))
+        self.assertEqual(bridge.viewer.label_updates, 1)
+        with self.assertRaises(ValueError):
+            McpBridge._tool_zoom_to(bridge, dict(window, time_format="utc"))
+        self.assertEqual(bridge.main_vb.x_range, (0.0, 10.0))   # the rejected call changed nothing
+        McpBridge._tool_zoom_to(bridge, window)
+        self.assertEqual(bridge.main_vb.x_range, (1767196800.0, 1767196810.0))
+
+    def test_highlight_bands_accept_labels_and_colours(self):
+        bridge = _GuiBridge()
+        bands = McpBridge._highlight_bands(bridge, {"ranges": [
+            [10, 20],
+            [30, 40, "E-STOP"],
+            [50, 60, "GWD", "#d62728"],
+        ]})
+        self.assertEqual(bands, [(10.0, 20.0, None, None), (30.0, 40.0, "E-STOP", None),
+                                 (50.0, 60.0, "GWD", "#d62728")])
+        for bad in ({"ranges": []},
+                    {"ranges": [[1, 2, 3, 4, 5]]},
+                    {"ranges": [[2, 1]]},
+                    {"ranges": [[1, 2, ""]]},
+                    {"ranges": [[1, 2, 5]]},
+                    {"ranges": [[1, 2, "x", "not-a-colour"]]},
+                    {"ranges": [[1, 2]] * (MCP_MAX_HIGHLIGHT_BANDS + 1)}):
+            with self.assertRaises(ValueError):
+                McpBridge._highlight_bands(bridge, bad)
+
+    def test_highlight_range_passes_labels_colours_and_append_through(self):
+        bridge = _GuiBridge()
+        reply = McpBridge._tool_highlight_range(bridge, {
+            "ranges": [[10, 20, "halt"], [30, 31, "short", "#1f77b4"]], "append": True})
+        self.assertTrue(reply["appended"])
+        self.assertEqual(reply["count"], 2)
+        self.assertEqual([(row["label"], row["color"]) for row in reply["ranges"]],
+                         [("halt", "#ffa500"), ("short", "#1f77b4")])
+        self.assertEqual(bridge.viewer.drawn[-1][1], True)          # append reached the viewer
+        self.assertEqual([b[:2] for b in bridge.viewer.drawn[-1][0]],
+                         [(10.0, 20.0), (30.0, 31.0)])
+        self.assertFalse(McpBridge._tool_highlight_range(
+            bridge, {"ranges": [[10, 20]]})["appended"])
 
 
 class McpRegressions(unittest.TestCase):

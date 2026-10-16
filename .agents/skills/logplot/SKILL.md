@@ -169,7 +169,7 @@ tool:
 | `list_files`, `get_view_range`, `screenshot_plot` | nothing | `call list_files` |
 | `list_series` | nothing (`file` optional) | `call list_series` |
 | `zoom_to`, `measure_delta` | `t1`, `t2` | `call zoom_to '{"t1": …, "t2": …}'` |
-| `highlight_range` | `ranges` | `call highlight_range '{"ranges": [[t1, t2]]}'` |
+| `highlight_range` | `ranges` | `call highlight_range '{"ranges": [[t1, t2, "label"]]}'` |
 | `set_timezone` | `offset` (`-12`…`+12`) | `call set_timezone '{"offset": 8}'` |
 | `plot_series`, `unplot_series` | `column` or `columns` (checked at call time) | `call plot_series '{"column": "mpc_ctrl_mode"}'` |
 | `compute_series` | `column`, `mode` (`1nd` / `2nd` / `abs`) | `call compute_series '{"column": "mpc_ctrl_t_play", "mode": "abs"}'` |
@@ -177,6 +177,11 @@ tool:
 
 Confirm required parameters with `tools --name <tool> --full` before a call that looks
 like it should have worked; the server rejects unknown parameters outright.
+
+Every tool that reports a time back — `get_window`, `find_changes`, `find_text`,
+`search_text`, `zoom_to`, `highlight_range`, `measure_delta`, `get_view_range` — takes
+`time_format: "iso"` and then answers with the instance's offset. Inputs accept ISO 8601
+either way.
 
 ### PowerShell: pass JSON as a file, not inline
 
@@ -249,6 +254,13 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
   If you infer something (for example what an alarm string denotes), label it as your
   inference, not the tool's output.
 - **Two things may be assumed**: CSV format, and that the first column is the timestamp.
+- **Marking is visible state on the user's screen.** `highlight_range` draws bands that
+  *replace* whatever an earlier call drew unless you pass `"append": true`; give every band
+  a label (`[t1, t2, "E-STOP"]`) — the label is what tells the user which band is which,
+  and it is drawn at the top of the band. Colours cycle through a palette per band, or pass
+  a Qt colour name / `#rrggbb` as the fourth item. A band too short to see at the current
+  zoom also gets a dashed marker line at its centre (`marker: true` in the reply) — say so
+  in the reply text you write, because a 0.5 s band is still sub-pixel at some zooms.
 - **Backpressure**: the GUI thread serves one tool call at a time and rejects the 9th
   queued call with `server busy`. Send fewer calls at once (≤8, ideally fewer) and retry.
 - **Destructive operations do not exist** (no delete, no save/load state, no script
@@ -274,7 +286,8 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 4. `get_window` with `columns: [...]` and `t1 == t2` (snapshot) to read N signals at the
    instant of interest in one call.
 5. Report the finding with timestamps in the user's timezone (`time_format: "iso"`), and
-   say which calls produced the numbers.
+   say which calls produced the numbers. When you mark more than one finding, label every
+   band and `"append": true` so the earlier ones stay on screen.
 
 ## Troubleshooting
 

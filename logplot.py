@@ -470,6 +470,13 @@ MCP_MAX_MATCHED_VALUES = 20    # cap on the distinct matched values find_text re
 MCP_TEXT_SEARCH_TIMEOUT = 5.0  # wall-clock budget for one find_text call, against runaway patterns
 MCP_AGG_KINDS = ("min", "max", "first", "last")
 MCP_FLEET_TOLERANCE_S = 1.0    # runs within this many seconds of a cluster's start join it
+# Bands the agent draws (highlight_range): cycled per band so several are distinguishable
+# without the caller picking colours, and labelled at the top of the main axis.
+MCP_HIGHLIGHT_COLORS = ("#ffa500", "#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#8c564b")
+# A band narrower than this fraction of the visible span cannot be seen, so a dashed
+# marker line is drawn at its centre as well.
+MCP_HIGHLIGHT_MARKER_FRACTION = 0.004
+MCP_MAX_HIGHLIGHT_BANDS = 64   # cap on bands in one highlight_range call
 # The classic catastrophic-backtracking shapes, e.g. (a+)+: refused before they ever run.
 MCP_REGEX_NESTED_QUANTIFIER = re.compile(r"\([^)]*[+*][^)]*\)[+*]")
 MCP_MAX_PENDING_CALLS = 8      # more than this many calls queued for the GUI thread -> 'server busy'
@@ -981,6 +988,7 @@ class CSVPlotViewer(QMainWindow):
         self.pinned_results = {} # (file_path, timestamp, series) -> dict of pinned info
         self.current_search_index = -1
         self.mcp_highlights = []  # LinearRegionItems the MCP layer drew (highlight_range)
+        self.mcp_highlight_labels = []  # [(pg.TextItem, t)] pinned to the top of the view
 
         self._init_ui()
         self._create_menu()
@@ -1149,6 +1157,7 @@ class CSVPlotViewer(QMainWindow):
         self.measure_line1.sigPositionChanged.connect(self.update_measure_label)
         self.measure_line2.sigPositionChanged.connect(self.update_measure_label)
         self.main_vb.sigRangeChanged.connect(self.update_measure_label)
+        self.main_vb.sigRangeChanged.connect(self.update_highlight_labels)
 
     # def uncheck_series(self, ss: SeriesState):
     #     """Finds an item in the tree model by its key and unchecks it."""
@@ -2401,20 +2410,67 @@ class CSVPlotViewer(QMainWindow):
         self.measure_text1.setPos(pos1, y_min)
         self.measure_text2.setPos(pos2, y_min)
 
-    def set_highlight_regions(self, ranges):
-        """Replace the agent-drawn time bands (MCP highlight_range) with the given ones."""
-        vb = self.mouse_vb
-        for region in self.mcp_highlights:
-            vb.removeItem(region)
+    def update_highlight_labels(self):
+        """Keep the band labels pinned to the top of whatever the main axis is showing."""
+        if not self.mcp_highlight_labels:
+            return
+        top = self.main_vb.viewRange()[1][1]
+        for text, t in self.mcp_highlight_labels:
+            text.setPos(t, top)
+
+    def clear_highlight_regions(self):
+        """Remove every band, marker and label the MCP layer drew."""
+        for item in self.mcp_highlights + [text for text, _t in self.mcp_highlight_labels]:
+            self.mouse_vb.removeItem(item)
         self.mcp_highlights = []
-        for t1, t2 in ranges:
+        self.mcp_highlight_labels = []
+
+    def set_highlight_regions(self, bands, append=False):
+        """Draw the agent's time bands (MCP highlight_range), replacing or extending.
+
+        Each band is (t1, t2, label, color): the label names it for the human reading the
+        plot, the colour is cycled from MCP_HIGHLIGHT_COLORS when the caller gives none. A
+        band too narrow to see at the current zoom also gets a dashed marker line at its
+        centre. Returns what was drawn, for the reply.
+        """
+        if not append:
+            self.clear_highlight_regions()
+        vb = self.mouse_vb
+        start, end = self.main_vb.viewRange()[0]
+        span = float(end) - float(start)
+        drawn = []
+        for index, (t1, t2, label, color) in enumerate(bands):
+            chosen = color or MCP_HIGHLIGHT_COLORS[index % len(MCP_HIGHLIGHT_COLORS)]
+            rgba = QColor(chosen)
+            rgba.setAlpha(40)
             region = pg.LinearRegionItem()
             region.setRegion((t1, t2))
-            region.setBrush(pg.mkBrush(255, 165, 0, 40))
+            region.setBrush(pg.mkBrush(rgba))
             region.setMovable(False)
             region.setZValue(-100)
             vb.addItem(region, ignoreBounds=True)
             self.mcp_highlights.append(region)
+
+            width = float(t2) - float(t1)
+            marker = bool(span > 0 and width < span * MCP_HIGHLIGHT_MARKER_FRACTION)
+            if marker:
+                line = pg.InfiniteLine(pos=(float(t1) + float(t2)) / 2.0, angle=90, movable=False,
+                                       pen=pg.mkPen(QColor(chosen), width=1, style=Qt.DashLine))
+                line.setZValue(-99)
+                vb.addItem(line, ignoreBounds=True)
+                self.mcp_highlights.append(line)
+            if label:
+                # anchor (0, 0) = the text's top-left sits at the position, i.e. just inside
+                # the top edge; (0, 1) would hang it above the view and clip it. No 'fill':
+                # pyqtgraph 0.13.7 paints that polygon over the glyphs.
+                text = pg.TextItem(str(label), color=QColor(chosen).lighter(140), anchor=(0, 0))
+                text.setZValue(100)
+                vb.addItem(text, ignoreBounds=True)
+                self.mcp_highlight_labels.append((text, float(t1)))
+            drawn.append({"t1": float(t1), "t2": float(t2), "label": label,
+                          "color": chosen, "marker": marker})
+        self.update_highlight_labels()
+        return drawn
 
 
     # --- 全局搜索與表格功能方法 ---
@@ -3277,15 +3333,22 @@ class McpBridge(QObject):
         self._add_tool(
             "get_view_range",
             "The time and value range the user is currently looking at, from the main plot "
-            "and from the enum lanes on the right axis. Unix seconds.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
+            "and from the enum lanes on the right axis. Times are Unix seconds unless "
+            "time_format is 'iso'; the y values are plot coordinates either way.",
+            {"type": "object",
+             "properties": {
+                 "time_format": {"type": "string",
+                                 "description": "'unix' (default) or 'iso' for the returned times."},
+             },
+             "additionalProperties": False},
             self._tool_get_view_range,
         )
         self._add_tool(
             "zoom_to",
             "Move the plot to the window [t1, t2] so the user looks at it. Unix seconds or "
-            "ISO 8601. When curves are plotted on the main axis, the y range follows them "
-            "inside the window; the enum lanes on the right axis keep their own range.",
+            "ISO 8601, and the reply echoes the window in the same shape (time_format). When "
+            "curves are plotted on the main axis, the y range follows them inside the window; "
+            "the enum lanes on the right axis keep their own range.",
             {
                 "type": "object",
                 "properties": {
@@ -3293,6 +3356,8 @@ class McpBridge(QObject):
                            "description": "Window start: Unix seconds, or an ISO 8601 timestamp."},
                     "t2": {"type": ["number", "string"],
                            "description": "Window end (inclusive), same formats as t1."},
+                    "time_format": {"type": "string",
+                                    "description": "'unix' (default) or 'iso' for the returned times."},
                 },
                 "required": ["t1", "t2"],
                 "additionalProperties": False,
@@ -3302,16 +3367,25 @@ class McpBridge(QObject):
         self._add_tool(
             "highlight_range",
             "Draw shaded time bands on the plot so the user can see where you found "
-            "something. Each range is [t1, t2] in Unix seconds or ISO 8601; the bands "
-            "replace the ones an earlier call drew.",
+            "something. Each band is [t1, t2], or [t1, t2, label], or [t1, t2, label, colour]: "
+            "times in Unix seconds or ISO 8601, the label shown on the plot, the colour a Qt "
+            "colour name or #rrggbb (cycled when omitted). A band too narrow to see at the "
+            "current zoom also gets a dashed marker line at its centre. Bands replace the ones "
+            "an earlier call drew unless append=true.",
             {
                 "type": "object",
                 "properties": {
                     "ranges": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": ["number", "string"]}},
-                        "description": "The time bands to draw, each [t1, t2].",
+                        "description": "The bands to draw, each [t1, t2] with an optional label "
+                                       "and colour.",
                     },
+                    "append": {"type": "boolean",
+                               "description": "Keep the bands already on the plot and add these "
+                                              "(default false: replace them)."},
+                    "time_format": {"type": "string",
+                                    "description": "'unix' (default) or 'iso' for the returned times."},
                 },
                 "required": ["ranges"],
                 "additionalProperties": False,
@@ -3331,6 +3405,8 @@ class McpBridge(QObject):
                            "description": "First line: Unix seconds, or an ISO 8601 timestamp."},
                     "t2": {"type": ["number", "string"],
                            "description": "Second line (inclusive), same formats as t1."},
+                    "time_format": {"type": "string",
+                                    "description": "'unix' (default) or 'iso' for the returned times."},
                 },
                 "required": ["t1", "t2"],
                 "additionalProperties": False,
@@ -4280,21 +4356,23 @@ class McpBridge(QObject):
     # read tools, and they answer with the state they left the viewer in.
 
     def _tool_get_view_range(self, args):
+        fmt, _tz = self._time_formatter(args)
         main_x, main_y = self.viewer.main_vb.viewRange()
         right_x, right_y = self.viewer.second_vb.viewRange()
         return {
-            "main": {"x": [float(main_x[0]), float(main_x[1])],
+            "main": {"x": [fmt(main_x[0]), fmt(main_x[1])],
                      "y": [float(main_y[0]), float(main_y[1])]},
-            "right": {"x": [float(right_x[0]), float(right_x[1])],
+            "right": {"x": [fmt(right_x[0]), fmt(right_x[1])],
                       "y": [float(right_y[0]), float(right_y[1])]},
             "tz": _offset_text(self.viewer.x_axis.utcOffset),
         }
 
     def _tool_zoom_to(self, args):
         t1, t2 = self._window_args(args)
+        fmt, _tz = self._time_formatter(args)
         main = self.viewer.main_vb
         main.setXRange(t1, t2, padding=0)
-        out = {"x": [t1, t2]}
+        out = {"x": [fmt(t1), fmt(t2)], "tz": _offset_text(self.viewer.x_axis.utcOffset)}
         lo, hi = self._visible_y_range(t1, t2)
         if lo is not None:
             main.setYRange(lo, hi, padding=0)
@@ -4335,33 +4413,52 @@ class McpBridge(QObject):
             lo, hi = lo - 1.0, hi + 1.0
         return lo, hi
 
-    def _tool_highlight_range(self, args):
+    def _highlight_bands(self, args):
+        """ranges: [t1, t2], [t1, t2, label], or [t1, t2, label, colour] per band."""
         raw = args.get("ranges")
         if raw is None or not isinstance(raw, list) or not raw:
             raise ValueError("'ranges' must be a non-empty list of [t1, t2] pairs")
-        if len(raw) > 64:
-            raise ValueError("'ranges' accepts at most 64 bands at once")
-        ranges = []
-        for i, pair in enumerate(raw):
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                raise ValueError(f"ranges[{i}] must be a [t1, t2] pair")
-            a = self._window_time(pair[0], f"ranges[{i}][0]")
-            b = self._window_time(pair[1], f"ranges[{i}][1]")
+        if len(raw) > MCP_MAX_HIGHLIGHT_BANDS:
+            raise ValueError(f"'ranges' accepts at most {MCP_MAX_HIGHLIGHT_BANDS} bands at once")
+        bands = []
+        for i, item in enumerate(raw):
+            if not isinstance(item, (list, tuple)) or not 2 <= len(item) <= 4:
+                raise ValueError(f"ranges[{i}] must be [t1, t2] with an optional label and "
+                                 f"colour (at most 4 items)")
+            a = self._window_time(item[0], f"ranges[{i}][0]")
+            b = self._window_time(item[1], f"ranges[{i}][1]")
             if a > b:
                 raise ValueError(f"ranges[{i}] start ({a}) must be <= end ({b})")
-            ranges.append((a, b))
-        self.viewer.set_highlight_regions(ranges)
-        return {"ranges": [[a, b] for a, b in ranges]}
+            label = item[2] if len(item) > 2 else None
+            if label is not None and (not isinstance(label, str) or not label.strip()):
+                raise ValueError(f"ranges[{i}][2] must be a non-empty label string")
+            color = item[3] if len(item) > 3 else None
+            if color is not None and (not isinstance(color, str) or not QColor(color).isValid()):
+                raise ValueError(f"ranges[{i}][3] must be a colour name or #rrggbb, "
+                                 f"got {color!r}")
+            bands.append((a, b, label, color))
+        return bands
+
+    def _tool_highlight_range(self, args):
+        append = bool(args.get("append", False))
+        bands = self._highlight_bands(args)
+        drawn = self.viewer.set_highlight_regions(bands, append=append)
+        fmt, _tz = self._time_formatter(args)
+        return {"appended": append, "count": len(drawn), "tz": _offset_text(self.viewer.x_axis.utcOffset),
+                "ranges": [{"t1": fmt(row["t1"]), "t2": fmt(row["t2"]), "label": row["label"],
+                            "color": row["color"], "marker": row["marker"]} for row in drawn]}
 
     def _tool_measure_delta(self, args):
         t1, t2 = self._window_args(args)
+        fmt, _tz = self._time_formatter(args)
         viewer = self.viewer
         was_enabled = viewer.measure_mode
         viewer.toggle_measure_mode(True)    # may reposition the lines; the calls below win
         viewer.measure_line1.setValue(t1)
         viewer.measure_line2.setValue(t2)
         viewer.update_measure_label()
-        return {"t1": t1, "t2": t2, "delta_s": t2 - t1,
+        return {"t1": fmt(t1), "t2": fmt(t2), "delta_s": t2 - t1,
+                "tz": _offset_text(viewer.x_axis.utcOffset),
                 "measure_mode": True, "was_enabled": was_enabled}
 
     def _tool_set_timezone(self, args):

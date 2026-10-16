@@ -58,7 +58,7 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界，以及 client 落檔（`_result_name` / `_result_rows` / `_spill_result` 的檔名、stub 與位元組數）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設與 `kind` / `prefix` 過濾、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result` 的檔名、stub 與位元組數），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（16 項，全部上線）
 
@@ -71,11 +71,12 @@ flowchart LR
 | `get_window(file?, column?, columns?, t1, t2, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 五種可指定模式（`segments` / `transitions` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
 | `find_text(pattern, regex?, ignore_case?, file?, columns?, t1?, t2?, limit?, time_format?)` | 對窗內去重後的字串值比對；回每欄命中數 / 去重命中值 / 前 N 筆 `[t, file, column, value]` | ✅ |
 | `search_text(q, limit?, time_format?)` | `search_input.setText` + `search_global_text()`（驅動 GUI 搜尋表，`q` 是 regex） | ✅ |
-| `get_view_range` | `main_vb.viewRange()`（唯讀；`main` + `right` 的 x / y） | ✅ |
+| `get_view_range(time_format?)` | `main_vb.viewRange()`（唯讀；`main` + `right` 的 x / y） | ✅ |
+…
+| `zoom_to(t1, t2, time_format?)` | `main_vb.setXRange` + 依已畫曲線算 y 範圍；回聲窗（`x` / `y` / `tz`） | ✅ |
+| `highlight_range(ranges, append?, time_format?)` | 每段 `[t1, t2, label?, color?]`：`pg.LinearRegionItem` 加進 `mouse_vb` 覆蓋層（≤64 段、不可互動，色盤依段序循環）、極窄段補虛線標記線、標籤用 `pg.TextItem` 釘在視窗頂端；`append=true` 保留既有標示，否則取代。回應 `{appended, count, tz, ranges: [{t1, t2, label, color, marker}]}` | ✅ |
+| `measure_delta(t1, t2, time_format?)` | `measure_line{1,2}` + 啟用 measure mode（回應明報） | ✅ |
 | `plot_series` / `unplot_series` | `column_item.setCheckState()` → `on_item_changed` | ✅ |
-| `zoom_to(t1, t2)` | `main_vb.setXRange` + 依已畫曲線算 y 範圍 | ✅ |
-| `highlight_range(ranges)` | `pg.LinearRegionItem` 加進 `mouse_vb` 覆蓋層（≤64 段，不可互動） | ✅ |
-| `measure_delta(t1, t2)` | `measure_line{1,2}` + 啟用 measure mode（回應明報） | ✅ |
 | `compute_series(file?, column, mode)` | `create_computed_series`（`1nd` / `2nd` / `abs`；字串欄先回錯，避免 modal 卡死） | ✅ |
 | `set_timezone(offset)` | `set_timezone_offset`（-12…+12，各窗回應的 `tz` 即回讀） | ✅ |
 | `screenshot_plot` | `plot_widget.grab()` → PNG base64（MCP image content，僅 vision 模型有用） | ✅ |
@@ -135,14 +136,6 @@ flowchart LR
 | N15 | `load_signal_list` tool（或修正 skill 文字） | SKILL.md 說「意義來自 loaded SignalList」，但 16 個 tool 無載入入口——文件承諾了、能力不存在（案例 D 的 `servo_alarm_code` `95.5` vs `95.3`、mode 數字碼只能留「待查」）。建議加 `load_signal_list(path)`（或 `list_series` 加 `signal_list` 參數）把 enum 值對映 label；順帶讓低基數 **text** 欄（`alarm_data` 17 個相異字串）也回 distinct values（目前只有 enum 有 `values`） |
 | R1 | 語意相關的既有決議 | enum `labels` 碼表不內建（以 `values` + 使用者 / SignalList 補語意）；`alarm_data` 不解析內容文法（N5 只做結構性分段）；`kind` 單檔門檻誤標只報不統一；「呼叫端覆寫 `kind`」不採納 |
 
-### E. 標示品質（GUI 工具）
-
-| # | 項目 | 說明 |
-|---|---|---|
-| ★N10 | `highlight_range` 支援標籤與顏色 | 如 `[t1, t2, "E-STOP"]`；使用者看標示時無法分辨各段意義。極短區間（0.6 s）在原縮放下不可見，建議自動加最小寬度或標記線 |
-| N11 | 標示可累加 | 現行每次呼叫取代前次（schema 明寫 replace）；加 `append` 或分組名稱 |
-| N8 | GUI 工具時間格式一致 | `zoom_to` / `highlight_range` / `measure_delta` 接受 ISO 輸入，回傳卻是 Unix 秒且沒有 `time_format`（`get_window` 有）→ 加 `time_format` 或回傳時附 ISO |
-
 ### F. 小改
 
 | # | 項目 | 說明 |
@@ -172,4 +165,5 @@ flowchart LR
 - **Unix 秒是 float**：2026 年解析度約 240 ns，把 `list_files` 回的 `end` 原樣丟回去當 `t1 == t2` 可能落在樣本旁邊（回 `samples: 0`），已用 `window_too_small` 明示。
 - **`find_text` 的 ReDoS 殘餘風險**：`re` 無可中斷的比對，**單一值的災難性回溯仍會卡到 client 逾時**；現有防護為 pattern 長度上限、巢狀量詞啟發式、5 s 牆鐘預算（在「多個值」層級檢查）、逐值 try/except。要根治需換有時限的 regex 引擎＝加依賴，與零新依賴衝突。**5 s 預算路徑本身未被測試涵蓋**（要觸發它得先有能繞過啟發式又會卡住的 pattern）。`search_text` 的 `q` 走 `str.contains`，沒有這四道防護（比對範圍僅已勾選的文字系列，規模小得多，但呼叫端仍應避免病態 pattern）。
 - **端到端契約測試缺口**：原 286 項的 `mcp_test.py`（真 GUI + 真 `.zst` + 真 HTTP，基線是案例 C 九檔 `log-20260928_mpc_ctrl_101…109.csv.zst`，206 欄同 schema）已移除——那批 fixture 不在 repo 內，`C:\Users\viking\test-log` 也已不存在，套件無法重現；它的 ground-truth 產生器（`_tmp/measure_fleet.py`、`_tmp/fleet_ground_truth.json`）與執行時產生的 `_tmp` fixture 一併刪除。留下的自動化覆蓋只有 `test_mcp_regressions.py`（單元層，見「測試」）。要恢復端到端覆蓋，得先決定 fixture 放哪：repo 內的小樣本 log，或一支可重現的產生腳本。
+- **pyqtgraph 0.13.7 的 `TextItem` 兩個坑**（畫標示時踩到）：`fill=` 的填色多邊形會被畫在字形之上（標籤變成暗塊），而 `anchor=(0, 1)` 會把文字擺到 anchor 點**上方**（釘在視窗頂端時被裁掉）。現在的寫法是 `anchor=(0, 0)`、不給 `fill`、顏色用 `QColor(...).lighter(140)` 以確保在黑色背景上可讀；`LinearRegionItem` 沒有 `setOpts` / `setPen`，只能用 `setBrush` + `setMovable`。
 - **skill 只在 session 邊界被重讀**：新 session 或 `/clear` 之後才會進系統提示的技能清單。
