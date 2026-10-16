@@ -5,7 +5,7 @@ description: Drive the running LogPlot desktop log viewer (CSV / CSV.ZST machine
 
 # Driving LogPlot from the command line
 
-`logplot.py` in the repository provides a stdlib-only command-line client for the MCP
+`logplot.py` in `<log_tools>` provides a stdlib-only command-line client for the MCP
 endpoint of a **running LogPlot GUI**. Client commands run before GUI dependencies are
 imported. Every call acts on the window the human is looking at, so **the user sees
 every change** (files loaded, series plotted) immediately.
@@ -13,30 +13,84 @@ every change** (files loaded, series plotted) immediately.
 Nothing is started, connected, or loaded until you run a command — the client half of
 MCP lives in `logplot.py`, not in the agent's session.
 
-## Installation setup
+## Setup — locating `<log_tools>`
 
-When installing this skill, ask the user for the absolute path to their `log_tools`
-directory. Use that answer as `<repo>` for the installed skill, and verify that
-`<repo>/logplot.py` exists. If the user has already supplied the path, use it without
-asking again. If the path is not recorded after installation, ask before running a
-command that needs `<repo>`.
+`<log_tools>` is the deployment directory that holds `logplot.py` and its embedded
+interpreter `runtime\python.exe`. This skill may be installed anywhere — a project
+`.agents/skills`, a user-level skills directory, a copy handed to a colleague — so
+**never derive `<log_tools>` from this file's own location**. Resolve it in this order:
 
-In the examples below, `<repo>` means that `log_tools` directory. Run the commands
-from that directory or replace `<repo>` with its absolute path.
+1. `$LOGPLOT_DIR` — the client's own convention (`start`'s `--logplot-dir` defaults to it).
+2. A `log_tools` directory on this machine. Check each candidate and keep the first that
+   holds **both** `logplot.py` and `runtime/python.exe`:
+
+   ```bash
+   for d in "$LOGPLOT_DIR" /c/log_tools /d/log_tools "$HOME/log_tools" "$PWD/log_tools"; do
+     if [ -f "$d/logplot.py" ] && [ -f "$d/runtime/python.exe" ]; then echo "$d"; break; fi
+   done
+   ```
+
+   Windows equivalents: `C:\log_tools`, `D:\log_tools`, `%USERPROFILE%\log_tools`, and
+   the directory the logs themselves live in (`log_tools` is often a checkout sitting
+   next to the log files).
+3. Ask the user for the absolute path and reuse it for the rest of the session; write it
+   into this file only if this copy is the user's own — a shared or project copy stays
+   machine-agnostic.
+
+Never substitute a different interpreter just because `<log_tools>\runtime\python.exe` is
+missing — a wrong Python may import a different `logplot.py` or none of the deployed
+dependencies.
+
+In the examples below `<log_tools>` is that absolute directory; the client runs from any
+working directory because every path passed to it is absolute.
 
 ## Prerequisites
 
-- Use Python 3.9+. Unless otherwise specified, the runtime is located in `<repo>`.
-  Set `LOGPLOT_MCP_TOKEN` if the instance requires a Bearer token.
-- Endpoint resolution order: `--url` / `$LOGPLOT_MCP_URL` → the GUI's own file
-  `%TEMP%\logplot-mcp.json` → `http://127.0.0.1:8790/mcp`.
+### Windows: run the deployed interpreter, never PATH `python`
+
+Windows ships a `python.exe` App-Execution-Alias stub in `%LOCALAPPDATA%\Microsoft\
+WindowsApps`. It is first on PATH, prints nothing and exits **9009** when the Store app
+is not installed, so a call looks like it silently did nothing. Always name the deployed
+interpreter explicitly:
+
+| Shell | Invocation |
+|---|---|
+| cmd.exe | `"<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" status` |
+| PowerShell | `& "<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" status` |
+| bash / git-bash | `"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" status` |
+
+PowerShell needs the `&` call operator in front of a quoted path; backslashes and
+forward slashes both work, but keep the quotes in every shell. The examples below use
+the bash form — for cmd.exe swap the slashes, for PowerShell add `&`.
+
+- The interpreter is the deployment's embedded CPython 3.13.3 (`runtime\python.exe`).
+  Python 3.9+ is all the client needs, but this is the one the GUI itself runs.
+- **Do not use `<log_tools>\logplot.exe` or `logcsv.exe` as the client.** They are PyStand
+  launchers for the GUI: before running `logplot.py` they re-bind the child's
+  stdout/stderr to `CONOUT$`, so piping, redirection and capture see **0 bytes** (the
+  text exists only on an interactive console screen), and when no console can be
+  attached the output goes to NUL while exceptions surface as a MessageBox instead of a
+  traceback. Use the runtime interpreter above; the exes are how the user launches the
+  GUI.
+- Do not use `logplot.bat` if the deployment has one: it ends in `pause`, which blocks a
+  non-interactive shell, and it runs under `uv run`, which may resolve a different
+  interpreter than the deployed runtime.
+- If `<log_tools>\runtime\python.exe` is missing, stop and ask the user for their `log_tools`
+  directory. Diagnose before falling back: `py -3 -c "import sys; print(sys.executable)"`
+  and `where python` tell you whether PATH has a real interpreter or only the stub — report
+  what they resolved to rather than retrying the same command.
+- Set `LOGPLOT_MCP_TOKEN` if the instance requires a Bearer token.
+- Endpoint resolution order: `--url` / `$LOGPLOT_MCP_URL` → the GUI's own discovery file
+  — `status` reports its path as `discovery_file`, normally `%TEMP%\logplot-mcp.json` —
+  → `http://127.0.0.1:8790/mcp`. Treat `discovery_file` / `discovery_stale` as the truth
+  and never point a second client at a stale file.
 - If the GUI is not running there is **no** logplot tool in the agent's tool list: this
   skill is the entry point, and step 1 below is what brings the instance up.
 
 ## Step 1 — is an instance answering?
 
 ```bash
-python <repo>/logplot.py status
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" status
 ```
 
 - `"reachable": true` → use it (report `url` / `pid` to the user if useful).
@@ -44,14 +98,24 @@ python <repo>/logplot.py status
   its discovery file is left behind. Start a new one.
 - Not reachable → start it, optionally with the log already loaded:
 
-```bash
-python <repo>/logplot.py start --load "C:\path\to\log-20260101.log_mpc_ctrl_105.csv.zst"
+```powershell
+& "<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" start --load "C:\path\to\log-20260101.log_mpc_ctrl_105.csv.zst"
 ```
 
 `start` is lazy and idempotent: it returns immediately if the endpoint already answers,
 otherwise it launches `logplot.py`, waits up to 60 s for the handshake, and logs failures
-to `%TEMP%\logplot-mcp-launch.log`. Ask the user before starting a second instance if a
-window is already open on another port — two GUIs are two different states.
+to the file it names in `launch_log` (normally `%TEMP%\logplot-mcp-launch.log`). Ask the
+user before starting a second instance if a window is already open on another port — two
+GUIs are two different states.
+
+`start` launches the GUI with `--python` / `$LOGPLOT_PYTHON` if given, else the
+interpreter path hardcoded in `logplot.py` (`D:\log_tools\runtime\python.exe`) when that
+file exists, else the interpreter running the client; `--logplot-dir` / `$LOGPLOT_DIR`
+picks the directory holding `logplot.py` (default: the client's own directory). The
+`command` array it prints is ground truth for which `<log_tools>` — and which
+interpreter — that GUI came from: when it disagrees with the `<log_tools>` you resolved
+in Setup, adopt the directory from `command[1]` (the `logplot.py` it actually ran), and
+pass `--python` to pin the interpreter you intend to use.
 
 If the user is driving their own instance, do not start anything; use `call load_files`
 to add files to the one they have open.
@@ -59,9 +123,9 @@ to add files to the one they have open.
 ## Step 2 — get the contract from the server, never from memory
 
 ```bash
-python <repo>/logplot.py tools            # names + short descriptions
-python <repo>/logplot.py tools --full     # full inputSchema
-python <repo>/logplot.py tools --name get_window --full
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" tools            # names + short descriptions
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" tools --full     # full inputSchema
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" tools --name get_window --full
 ```
 
 The schema on the server is the contract. Do **not** hardcode parameter lists, defaults,
@@ -71,10 +135,10 @@ is running.
 ## Step 3 — call tools
 
 ```bash
-python <repo>/logplot.py call list_files
-python <repo>/logplot.py call find_changes '{"t1": 1767224240, "t2": 1767224600}'
-python <repo>/logplot.py call get_window @window.json
-python <repo>/logplot.py --compact call get_window '{"column": "mpc_ctrl_mode", "t1": "...", "t2": "...", "time_format": "iso"}'
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call list_files
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call find_changes '{"t1": 1767224240, "t2": 1767224600}'
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window @window.json
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" --compact call get_window '{"column": "mpc_ctrl_mode", "t1": "...", "t2": "...", "time_format": "iso"}'
 ```
 
 - stdout is the tool's JSON payload; a tool error exits 1 with the message on stderr.
@@ -85,17 +149,45 @@ python <repo>/logplot.py --compact call get_window '{"column": "mpc_ctrl_mode", 
   are bit-for-bit the single-file reply, and a file missing the column carries an error
   entry instead of failing the call). A unique basename also works.
 
+### PowerShell: pass JSON as a file, not inline
+
+PowerShell re-parses the command line it hands to a native program, and the double
+quotes inside an inline JSON argument are dropped — the client then sees
+`{t1: 1767224240}` and fails with `arguments are not valid JSON`. Write the JSON to a
+file and use `@file` (quote the whole token so PowerShell leaves it alone):
+
+```powershell
+'{"t1": 1767224240, "t2": 1767224600}' | Set-Content -Encoding utf8 C:\temp\find_changes.json
+& "<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" call find_changes "@C:\temp\find_changes.json"
+```
+
+cmd.exe and bash pass inline JSON unchanged; the Store-stub `python` failure above is
+the other way a Windows call dies without a message.
+
 ## Step 4 — many calls: one process, `batch`
 
 Each invocation pays an interpreter start (~0.15 s). For a set of queries, feed JSONL to
 one process instead — one handshake, then one JSON line per call:
 
 ```bash
-python <repo>/logplot.py batch <<'JSONL'
+"<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" batch <<'JSONL'
 {"tool": "find_changes", "args": {"t1": 1767224200, "t2": 1767224500}}
 {"tool": "get_window", "args": {"column": "mpc_ctrl_mode", "t1": 1767224200, "t2": 1767224500, "mode": "transitions"}}
 JSONL
 ```
+
+PowerShell has no heredoc redirection (`<` is reserved, error: `Missing file
+specification after redirection operator`); use a here-string, which also keeps the JSON
+off the command line:
+
+```powershell
+@'
+{"tool": "find_changes", "args": {"t1": 1767224200, "t2": 1767224500}}
+{"tool": "get_window", "args": {"column": "mpc_ctrl_mode", "t1": 1767224200, "t2": 1767224500, "mode": "transitions"}}
+'@ | & "<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" batch
+```
+
+cmd.exe: `"<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" batch < calls.jsonl`.
 
 Each output line is `{"tool": .., "ok": true, "result": ..}` or
 `{"tool": .., "ok": false, "error": ".."}`. "The same signal across N loaded files" does
@@ -143,8 +235,14 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 
 | Symptom | Cause / action |
 |---|---|
+| `python` exits **9009**, no message at all | PATH hits the Store stub → call `"<log_tools>\runtime\python.exe"` explicitly |
+| The command ran, exit code is sane, but stdout **and** stderr are empty (0 bytes), or a redirect produced an empty file | You used `logplot.exe` / `logcsv.exe` — the PyStand GUI build rebinds output to `CONOUT$`, so pipes and redirects never see it → use the runtime interpreter |
+| `arguments are not valid JSON` | PowerShell ate the quotes of an inline JSON argument → write the JSON to a file and pass `@file.json` |
+| `Missing file specification after redirection operator` | PowerShell has no `< file` / heredoc → here-string piped into `batch`, or `cmd.exe` with `< file` |
+| `logplot.py not found at ...` from `start` | `--logplot-dir` / `$LOGPLOT_DIR` does not hold `logplot.py` → point it at `<log_tools>` |
 | `cannot reach http://127.0.0.1:8790/mcp` | GUI not running → `start`, or the user's instance uses another port → `status` / `--url` |
 | `401 unauthorized` | Instance requires a token: set `LOGPLOT_MCP_TOKEN` (ask the user; never read the discovery file for it — the token is deliberately not in there) |
 | `server busy: ... waiting for the GUI thread` | >8 concurrent calls → send fewer, retry |
 | A call hangs > 60 s | A modal dialog is open in the GUI, or a big `.zst` is still parsing; the server reports its own 60 s timeout, so raise `--timeout` above it rather than expecting a fast retry |
 | `discovery_stale: true` | The GUI was force-killed; the stale file is harmless, `start` will overwrite it |
+| `logplot-mcp.json` / `logplot-mcp-launch.log` appear in `<log_tools>` instead of `%TEMP%` | Python's `tempfile.gettempdir()` found no usable temp directory and fell back to the process's current directory (the GUI that `start` launches runs with cwd `<log_tools>`). Harmless: the path in `discovery_file` is what both sides use — leave the file alone while a GUI is running |
