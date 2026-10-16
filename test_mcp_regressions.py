@@ -1,19 +1,21 @@
 """Small regression checks for fleet semantics and the HTTP request boundary."""
 
 import http.client
+import io
 import json
 import os
 import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
-from logplot import (McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS, MCP_MAX_REQUEST_BYTES,
-                     _fleet_rows, _result_name, _result_rows, _spill_result, _step_direction,
-                     _turn_rows)
+from logplot import (ClientError, McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS,
+                     MCP_MAX_REQUEST_BYTES, SeriesState, _fleet_rows, _result_name,
+                     _result_rows, _spill_result, _step_direction, _turn_rows, parse_arguments)
 
 
 class _WindowReader:
@@ -286,6 +288,72 @@ class TurnRows(unittest.TestCase):
         self.assertEqual(self.rows([1, 2, 3, "x"]), [(0, 1), (2, 3), (3, "x")])
 
 
+class _Column:
+    """The parts of SeriesState._classify needs, without the Qt objects."""
+
+    def __init__(self, df, name, is_string):
+        self.df, self.column_name, self.is_string_type = df, name, is_string
+
+
+class ArgumentsAndWindows(unittest.TestCase):
+    def test_call_reads_arguments_from_stdin(self):
+        with unittest.mock.patch("sys.stdin", io.StringIO('{"column": "mpc_ctrl_mode"}')):
+            self.assertEqual(parse_arguments("-"), {"column": "mpc_ctrl_mode"})
+        self.assertEqual(parse_arguments(None), {})
+        self.assertEqual(parse_arguments('{"a": 1}'), {"a": 1})
+        self.assertEqual(parse_arguments("null"), {})
+
+    def test_bad_json_says_what_powershell_does(self):
+        for raw in ('{a: 1}', '{"a": 1', ""):
+            with self.assertRaises(ClientError) as ctx:
+                parse_arguments(raw)
+            message = str(ctx.exception)
+            self.assertIn("not valid JSON", message)
+            self.assertIn("PowerShell", message)
+            self.assertIn("@file.json", message)
+
+    def test_window_can_be_asked_as_center_and_span(self):
+        bridge = _GuiBridge()
+        self.assertEqual(McpBridge._window_args(bridge, {"center": 100, "span": 10}),
+                         (95.0, 105.0))
+        self.assertEqual(
+            McpBridge._window_args(bridge, {"center": "2026-01-01T00:00:00+08:00", "span": 60}),
+            (1767196770.0, 1767196830.0))
+        # find_changes' optional window accepts the same pair
+        self.assertEqual(McpBridge._window_args(bridge, {"center": 100, "span": 4}, optional=True),
+                         (98.0, 102.0))
+        for bad in ({"center": 100}, {"span": 10}, {"center": 100, "span": 10, "t1": 1},
+                    {"center": 100, "span": -5}, {"center": 100, "span": 0},
+                    {"center": 100, "span": True}, {"span": 10, "t2": 1}):
+            with self.assertRaises(ValueError):
+                McpBridge._window_args(bridge, bad)
+        with self.assertRaises(ValueError) as ctx:
+            McpBridge._window_args(bridge, {})
+        self.assertIn("'center' and 'span'", str(ctx.exception))
+
+    def test_kind_reason_names_the_count_and_threshold(self):
+        strings = pd.DataFrame({"state": ["ready", "halt"] * 8})
+        self.assertEqual(
+            SeriesState._classify(_Column(strings, "state", True)),
+            ("enum", 2, "2 distinct strings < STRING_TEXT_THRESHOLD 15"))
+        many = pd.DataFrame({"msg": [f"line {i}" for i in range(20)]})
+        self.assertEqual(
+            SeriesState._classify(_Column(many, "msg", True)),
+            ("text", 20, "20 distinct strings >= STRING_TEXT_THRESHOLD 15"))
+        numeric = pd.DataFrame({"flag": [0, 1, 0, 1]})
+        self.assertEqual(
+            SeriesState._classify(_Column(numeric, "flag", False)),
+            ("enum", 2, "2 distinct values < NUMERIC_ENUM_THRESHOLD 3"))
+        analog = pd.DataFrame({"pos": [1.0, 2.0, 3.0]})
+        self.assertEqual(
+            SeriesState._classify(_Column(analog, "pos", False)),
+            ("analog", 3, "3 distinct values >= NUMERIC_ENUM_THRESHOLD 3"))
+        blank = pd.DataFrame({"unused": [float("nan")] * 4})
+        self.assertEqual(
+            SeriesState._classify(_Column(blank, "unused", False)),
+            ("enum", 0, "0 distinct values < NUMERIC_ENUM_THRESHOLD 3"))
+
+
 class McpRegressions(unittest.TestCase):
     def test_fleet_debounce_matches_per_file_runs(self):
         times = pd.Index([0, 1, 2, 3, 4], dtype="int64") * 1_000_000_000
@@ -339,6 +407,15 @@ class McpRegressions(unittest.TestCase):
         one = McpBridge._tool_find_changes(reader, {"file": "a.csv", "t1": 2, "t2": 3})
         self.assertEqual((one["t1"], one["t2"]), (2.0, 3.0))
         self.assertEqual([f["samples"] for f in one["files"]], [2])
+        self.assertEqual((one["files"][0]["sample_start"], one["files"][0]["sample_end"]),
+                         (2.0, 3.0))                                      # the sampled range
+        empty = McpBridge._tool_find_changes(reader, {"file": "a.csv", "t1": 10, "t2": 20})
+        self.assertEqual(empty["files"][0]["samples"], 0)
+        self.assertNotIn("sample_start", empty["files"][0])
+        ragged = McpBridge._tool_find_changes(reader, {"file": "a.csv", "t1": 0.5, "t2": 2.5})
+        self.assertEqual((ragged["files"][0]["t1"], ragged["files"][0]["t2"]), (0.5, 2.5))
+        self.assertEqual((ragged["files"][0]["sample_start"], ragged["files"][0]["sample_end"]),
+                         (1.0, 2.0))                                      # inside the window
         self.assertEqual([(row["column"], row["changed"]) for row in one["series"]],
                          [("counter", 1)])
         self.assertEqual(one["unchanged_series"], 2)

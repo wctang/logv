@@ -140,6 +140,7 @@ is running.
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window @window.json
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" --compact call get_window '{"column": "mpc_ctrl_mode", "t1": "...", "t2": "...", "time_format": "iso"}'
 "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window @window.json --out C:\temp\window.json
+echo '{"column": "mpc_ctrl_mode", "center": 1767224240, "span": 300}' | "<log_tools>/runtime/python.exe" "<log_tools>/logplot.py" call get_window -
 ```
 
 - stdout is the tool's JSON payload; a tool error exits 1 with the message on stderr.
@@ -175,8 +176,13 @@ tool:
 | `compute_series` | `column`, `mode` (`1nd` / `2nd` / `abs`) | `call compute_series '{"column": "mpc_ctrl_t_play", "mode": "abs"}'` |
 | `search_text` | `q` (a regex; needs a tracked text series) | `call search_text '{"q": "halt"}'` |
 
-Confirm required parameters with `tools --name <tool> --full` before a call that looks
-like it should have worked; the server rejects unknown parameters outright.
+Confirm required parameters with `tools --name <tool> --full`; the handler checks what it
+needs and answers with a named error (e.g. `'center' and 'span' go together`), but an
+unknown parameter is ignored rather than rejected, so a typo can look like a silent default.
+
+A window can be given two ways, in every tool that takes one: `t1`/`t2`, or the pair
+`center`/`span` ("the ten minutes around this moment") — same thing said differently, never
+mixed in one call.
 
 Every tool that reports a time back — `get_window`, `find_changes`, `find_text`,
 `search_text`, `zoom_to`, `highlight_range`, `measure_delta`, `get_view_range` — takes
@@ -196,7 +202,13 @@ file and use `@file` (quote the whole token so PowerShell leaves it alone):
 ```
 
 cmd.exe and bash pass inline JSON unchanged; the Store-stub `python` failure above is
-the other way a Windows call dies without a message.
+the other way a Windows call dies without a message. PowerShell's own pipe works too, and
+never touches the command line at all:
+
+```powershell
+'{"column": "mpc_ctrl_mode", "center": 1767224240, "span": 300}' |
+    & "<log_tools>\runtime\python.exe" "<log_tools>\logplot.py" call get_window -
+```
 
 ## Step 4 — many calls: one process, `batch`
 
@@ -272,12 +284,14 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    `constant_columns` (signals that never moved carry no information). Then
    `list_series`: with several files of one schema it lists the schema once with the rest
    named `same_as`, and names each enum's distinct values under `values`; a
-   `kind_conflicts` block reports any name drawn differently in different files.
-2. `find_changes` with no arguments screens the whole file (it defaults to each file's own
-   sampled range and reports per-file `t1` / `t2` / `samples`), then again over a narrow
-   window around the suspected moment — the second one lists exactly the signals that
-   moved there. Narrow a whole-file screen with `"kind": "enum"` or a name `prefix` when
-   the file has hundreds of signals.
+   `kind_conflicts` block reports any name drawn differently in different files, and
+   `kind_reason` says why each signal got its `kind` (the distinct count next to the
+   threshold it was compared with).
+2. `find_changes` with no arguments screens the whole file — each file reports its window
+   (`t1` / `t2`) and the range it actually sampled (`sample_start` / `sample_end`), which
+   is what you bisect with. Then again over a narrow window around the suspected moment —
+   the second one lists exactly the signals that moved there. Narrow a whole-file screen
+   with `"kind": "enum"` or a name `prefix` when the file has hundreds of signals.
 3. `get_window` with `mode: "transitions"` (state machines) or `mode: "summary"` +
    `group_by` (counts and durations per state/transition), `min_duration` to drop jitter.
    For a signal that ramps — a counter, a position, a temperature — `mode: "turns"` keeps

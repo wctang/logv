@@ -185,6 +185,9 @@ def cmd_tools(args):
 def parse_arguments(raw):
     if raw is None:
         return {}
+    if raw == "-":
+        # Same input channel as 'batch', and the one channel PowerShell does not mangle.
+        raw = sys.stdin.read()
     if raw.startswith("@"):
         path = pathlib.Path(raw[1:])
         try:
@@ -194,7 +197,10 @@ def parse_arguments(raw):
     try:
         parsed = json.loads(raw)
     except Exception as exc:
-        raise ClientError(f"arguments are not valid JSON: {exc}") from None
+        raise ClientError(
+            f"arguments are not valid JSON: {exc}. Inline JSON survives bash and cmd.exe but "
+            f"not PowerShell, which strips the inner double quotes -- pass '@file.json' or '-' "
+            f"and pipe the JSON in instead") from None
     if parsed is None:
         return {}
     if not isinstance(parsed, dict):
@@ -368,7 +374,8 @@ def build_parser():
     call = sub.add_parser("call", help="run one tool")
     call.add_argument("tool")
     call.add_argument("arguments", nargs="?",
-                      help="JSON object, or @file holding one (default: {})")
+                      help="JSON object, a @file holding one, or - to read it from stdin "
+                           "(default: {})")
     call.add_argument("--out", metavar="FILE",
                       help="write the reply to FILE and print only a stub "
                            "{tool, ok, rows, file, bytes} instead (replies too big for stdout)")
@@ -477,6 +484,17 @@ MCP_HIGHLIGHT_COLORS = ("#ffa500", "#1f77b4", "#d62728", "#2ca02c", "#9467bd", "
 # marker line is drawn at its centre as well.
 MCP_HIGHLIGHT_MARKER_FRACTION = 0.004
 MCP_MAX_HIGHLIGHT_BANDS = 64   # cap on bands in one highlight_range call
+# One window can be asked two ways: t1/t2, or center/span ("the ten minutes around this
+# moment"), which is how a question about an event is usually phrased. Every tool that
+# reads a time window accepts both, so the properties live here to keep them identical.
+MCP_WINDOW_PROPERTIES = {
+    "center": {"type": ["number", "string"],
+               "description": "Middle of the window: Unix seconds, or an ISO 8601 timestamp. "
+                              "Give this with 'span' instead of t1/t2."},
+    "span": {"type": "number",
+             "description": "Window length in seconds, centered on 'center' "
+                            "(both are given together, or neither)."},
+}
 # The classic catastrophic-backtracking shapes, e.g. (a+)+: refused before they ever run.
 MCP_REGEX_NESTED_QUANTIFIER = re.compile(r"\([^)]*[+*][^)]*\)[+*]")
 MCP_MAX_PENDING_CALLS = 8      # more than this many calls queued for the GUI thread -> 'server busy'
@@ -513,6 +531,7 @@ class SeriesState:
         self.series_data_mapping = None
         self._kind = None                   # memoised by the kind / distinct_count properties
         self._distinct = None
+        self._kind_reason = None
         self._enum_values = None            # memoised by the enum_values property
 
         self.display_name = self.column_name
@@ -554,15 +573,22 @@ class SeriesState:
         """How the viewer draws this series: "text" (tracked only), "enum" (a lane on the
         right axis) or "analog" (main axis). Memoised: the column never changes after load."""
         if self._kind is None:
-            self._kind, self._distinct = self._classify()
+            self._kind, self._distinct, self._kind_reason = self._classify()
         return self._kind
 
     @property
     def distinct_count(self):
         """Number of distinct values in the column, as used by kind."""
         if self._kind is None:
-            self._kind, self._distinct = self._classify()
+            self._kind, self._distinct, self._kind_reason = self._classify()
         return self._distinct
+
+    @property
+    def kind_reason(self):
+        """Why this kind: the distinct count next to the threshold it was compared with."""
+        if self._kind is None:
+            self._kind, self._distinct, self._kind_reason = self._classify()
+        return self._kind_reason
 
     @property
     def enum_values(self):
@@ -584,15 +610,27 @@ class SeriesState:
         return self._enum_values
 
     def _classify(self):
-        """Count distinct values over the whole column and turn that into a kind."""
+        """Count distinct values over the whole column and turn that into a kind.
+
+        Also returns the arithmetic of that decision, because 'why is this analog' is a
+        question the caller can only answer by seeing the count next to the threshold.
+        """
         column = self.df[self.column_name]
         if self.is_string_type:
             distinct = len(column.dropna().unique())
-            return ("text" if distinct >= STRING_TEXT_THRESHOLD else "enum"), distinct
+            if distinct >= STRING_TEXT_THRESHOLD:
+                return ("text", distinct,
+                        f"{distinct} distinct strings >= STRING_TEXT_THRESHOLD {STRING_TEXT_THRESHOLD}")
+            return ("enum", distinct,
+                    f"{distinct} distinct strings < STRING_TEXT_THRESHOLD {STRING_TEXT_THRESHOLD}")
 
         values = column.to_numpy(dtype=float)
         distinct = len(np.unique(values[~np.isnan(values)]))
-        return ("enum" if distinct < NUMERIC_ENUM_THRESHOLD else "analog"), distinct
+        if distinct < NUMERIC_ENUM_THRESHOLD:
+            return ("enum", distinct,
+                    f"{distinct} distinct values < NUMERIC_ENUM_THRESHOLD {NUMERIC_ENUM_THRESHOLD}")
+        return ("analog", distinct,
+                f"{distinct} distinct values >= NUMERIC_ENUM_THRESHOLD {NUMERIC_ENUM_THRESHOLD}")
 
     def set_color(self, new_color):
         self.color = new_color
@@ -3211,6 +3249,7 @@ class McpBridge(QObject):
                     "t2": {"type": ["number", "string"],
                            "description": "Window end (inclusive), same formats as t1. Omit for the "
                                           "file's own last sample, so the default is the whole file."},
+                    **MCP_WINDOW_PROPERTIES,
                     "file": {"type": "string",
                              "description": "Limit to one loaded file, by path or unique basename "
                                             "(see list_files). Omit to screen every loaded file."},
@@ -3287,6 +3326,7 @@ class McpBridge(QObject):
                                           "t1 == t2 asks for the snapshot at that instant."},
                     "t2": {"type": ["number", "string"],
                            "description": "Window end (inclusive), same formats as t1."},
+                    **MCP_WINDOW_PROPERTIES,
                     "max_points": {"type": "integer",
                                    "description": f"Budget, default {MCP_MAX_WINDOW_POINTS}, "
                                                   f"max {MCP_WINDOW_POINT_CAP}. Caps group rows in "
@@ -3330,7 +3370,6 @@ class McpBridge(QObject):
                     "time_format": {"type": "string",
                                     "description": "'unix' (default) or 'iso' for the returned times."},
                 },
-                "required": ["t1", "t2"],
                 "additionalProperties": False,
             },
             self._tool_get_window,
@@ -3369,6 +3408,7 @@ class McpBridge(QObject):
                     "t2": {"type": ["number", "string"],
                            "description": "Window end (inclusive), same formats as t1. Defaults "
                                           "to the end of each file."},
+                    **MCP_WINDOW_PROPERTIES,
                     "limit": {"type": "integer",
                               "description": f"Max hits returned, default {MCP_MAX_TEXT_MATCHES}."},
                     "time_format": {"type": "string",
@@ -3406,10 +3446,10 @@ class McpBridge(QObject):
                            "description": "Window start: Unix seconds, or an ISO 8601 timestamp."},
                     "t2": {"type": ["number", "string"],
                            "description": "Window end (inclusive), same formats as t1."},
+                    **MCP_WINDOW_PROPERTIES,
                     "time_format": {"type": "string",
                                     "description": "'unix' (default) or 'iso' for the returned times."},
                 },
-                "required": ["t1", "t2"],
                 "additionalProperties": False,
             },
             self._tool_zoom_to,
@@ -3455,10 +3495,10 @@ class McpBridge(QObject):
                            "description": "First line: Unix seconds, or an ISO 8601 timestamp."},
                     "t2": {"type": ["number", "string"],
                            "description": "Second line (inclusive), same formats as t1."},
+                    **MCP_WINDOW_PROPERTIES,
                     "time_format": {"type": "string",
                                     "description": "'unix' (default) or 'iso' for the returned times."},
                 },
-                "required": ["t1", "t2"],
                 "additionalProperties": False,
             },
             self._tool_measure_delta,
@@ -3671,6 +3711,7 @@ class McpBridge(QObject):
         for path in targets:
             df = self.viewer.dataframes[path]
             numeric, strings, plotted, tracked, labels, kinds, values = [], [], [], [], {}, {}, {}
+            reasons = {}
             facts = {}
             scan = self.viewer.file_scan(path) if detail else None
             relations = self.viewer.file_relations(path) if detail else {}
@@ -3699,6 +3740,7 @@ class McpBridge(QObject):
                 if ss is None:
                     continue
                 kinds[name] = ss.kind          # how the viewer draws it
+                reasons[name] = ss.kind_reason  # and the count/threshold behind that
                 enum_values = ss.enum_values   # None unless the kind is 'enum'
                 if enum_values:
                     values[name] = enum_values
@@ -3723,6 +3765,8 @@ class McpBridge(QObject):
                 entry["labels"] = labels
             if kinds:
                 entry["kinds"] = kinds
+            if reasons:
+                entry["kind_reason"] = reasons
             if values:
                 entry["values"] = values
             if detail:
@@ -3777,10 +3821,25 @@ class McpBridge(QObject):
     def _window_args(self, args, optional=False):
         """The requested window as Unix seconds.
 
-        With optional=True a missing bound stays None so the caller can default it per
-        file; the bounds are still validated against each other when both are present.
+        A window is given either as t1/t2 or as center/span ('the N seconds around this
+        moment', which is how a question about an event is usually phrased). With
+        optional=True a missing bound stays None so the caller can default it per file;
+        the bounds are still validated against each other when both are present.
         """
+        center, span = args.get("center"), args.get("span")
+        if center is not None or span is not None:
+            if center is None or span is None:
+                raise ValueError("'center' and 'span' go together: give both, or neither")
+            if args.get("t1") is not None or args.get("t2") is not None:
+                raise ValueError("give either 't1'/'t2' or 'center'/'span', not both")
+            if isinstance(span, bool) or not isinstance(span, (int, float)) or span <= 0:
+                raise ValueError("'span' must be a positive number of seconds")
+            middle = self._window_time(center, "center")
+            return middle - float(span) / 2.0, middle + float(span) / 2.0
+
         first, second = args.get("t1"), args.get("t2")
+        if not optional and (first is None or second is None):
+            raise ValueError("give 't1' and 't2', or 'center' and 'span', to define the window")
         t1 = None if optional and first is None else self._window_time(first, "t1")
         t2 = None if optional and second is None else self._window_time(second, "t2")
         if t1 is not None and t2 is not None and t1 > t2:
@@ -3846,8 +3905,14 @@ class McpBridge(QObject):
             file_t2 = t2 if t2 is not None else float(df.index[-1]) / 1e9
             start, stop = self._window_slice(df, file_t1, file_t2)
             window = df.iloc[start:stop]
-            files.append({"file": path, "t1": fmt(file_t1), "t2": fmt(file_t2),
-                          "samples": int(len(window))})
+            entry = {"file": path, "t1": fmt(file_t1), "t2": fmt(file_t2),
+                     "samples": int(len(window))}
+            if len(window):
+                # The sampled range, which is what a bisection actually splits: it differs
+                # from t1/t2 whenever the window edges fall between samples.
+                entry["sample_start"] = fmt(float(window.index[0]) / 1e9)
+                entry["sample_end"] = fmt(float(window.index[-1]) / 1e9)
+            files.append(entry)
             first = file_t1 if first is None else min(first, file_t1)
             last = file_t2 if last is None else max(last, file_t2)
 
@@ -4336,12 +4401,9 @@ class McpBridge(QObject):
         if wanted is not None and (not isinstance(wanted, list) or not wanted
                                    or not all(isinstance(name, str) and name for name in wanted)):
             raise ValueError("'columns' must be a non-empty list of signal names")
-        lower = args.get("t1")
-        upper = args.get("t2")
-        t1 = self._window_time(lower, "t1") if lower is not None else None
-        t2 = self._window_time(upper, "t2") if upper is not None else None
-        if t1 is not None and t2 is not None and t1 > t2:
-            raise ValueError(f"t1 ({t1}) must be <= t2 ({t2})")
+        # Same window rules as every other time-window tool (t1/t2 or center/span), but both
+        # bounds stay optional here: a file without them is searched over its whole range.
+        t1, t2 = self._window_args(args, optional=True)
 
         deadline = time.perf_counter() + MCP_TEXT_SEARCH_TIMEOUT
         files, series, matches, not_searched = [], [], [], []
