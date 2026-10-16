@@ -149,6 +149,29 @@ is running.
   are bit-for-bit the single-file reply, and a file missing the column carries an error
   entry instead of failing the call). A unique basename also works.
 
+### Minimal calls and which parameters are required
+
+An empty `{…}` is a valid argument object, so the shortest useful call is often the whole
+tool:
+
+| Tool | Required | Minimal call |
+|---|---|---|
+| `load_files` | `paths` | `call load_files '{"paths": ["…"]}'` |
+| `find_changes` | nothing — `t1` / `t2` default to the file's own first / last sample (whole file); `kind` (`analog` / `enum` / `text`, as `list_series` reports it) and `prefix` narrow the screen and the unchanged count with it | `call find_changes` |
+| `get_window` | `t1` / `t2` in the schema, plus `column` or `columns` (checked at call time); `mode: "summary"` also needs `group_by`, `mode: "aggregate"` needs `every` | `call get_window '{"column": "mpc_ctrl_mode", "t1": …, "t2": …}'` |
+| `find_text` | `pattern` (`t1` / `t2` optional) | `call find_text '{"pattern": "Halt"}'` |
+| `list_files`, `get_view_range`, `screenshot_plot` | nothing | `call list_files` |
+| `list_series` | nothing (`file` optional) | `call list_series` |
+| `zoom_to`, `measure_delta` | `t1`, `t2` | `call zoom_to '{"t1": …, "t2": …}'` |
+| `highlight_range` | `ranges` | `call highlight_range '{"ranges": [[t1, t2]]}'` |
+| `set_timezone` | `offset` (`-12`…`+12`) | `call set_timezone '{"offset": 8}'` |
+| `plot_series`, `unplot_series` | `column` or `columns` (checked at call time) | `call plot_series '{"column": "mpc_ctrl_mode"}'` |
+| `compute_series` | `column`, `mode` (`1nd` / `2nd` / `abs`) | `call compute_series '{"column": "mpc_ctrl_t_play", "mode": "abs"}'` |
+| `search_text` | `q` (a regex; needs a tracked text series) | `call search_text '{"q": "halt"}'` |
+
+Confirm required parameters with `tools --name <tool> --full` before a call that looks
+like it should have worked; the server rejects unknown parameters outright.
+
 ### PowerShell: pass JSON as a file, not inline
 
 PowerShell re-parses the command line it hands to a native program, and the double
@@ -219,8 +242,11 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    `list_series`: with several files of one schema it lists the schema once with the rest
    named `same_as`, and names each enum's distinct values under `values`; a
    `kind_conflicts` block reports any name drawn differently in different files.
-2. `find_changes` over the whole file, then again over a narrow window around the
-   suspected moment — the second one lists exactly the signals that moved there.
+2. `find_changes` with no arguments screens the whole file (it defaults to each file's own
+   sampled range and reports per-file `t1` / `t2` / `samples`), then again over a narrow
+   window around the suspected moment — the second one lists exactly the signals that
+   moved there. Narrow a whole-file screen with `"kind": "enum"` or a name `prefix` when
+   the file has hundreds of signals.
 3. `get_window` with `mode: "transitions"` (state machines) or `mode: "summary"` +
    `group_by` (counts and durations per state/transition), `min_duration` to drop jitter.
    Across several loaded files, omit `file` (per-file entries) or add `"fleet": true` to

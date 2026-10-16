@@ -3052,12 +3052,23 @@ class McpBridge(QObject):
                 "type": "object",
                 "properties": {
                     "t1": {"type": ["number", "string"],
-                           "description": "Window start: Unix seconds, or an ISO 8601 timestamp."},
+                           "description": "Window start: Unix seconds, or an ISO 8601 timestamp. "
+                                          "Omit for the file's own first sample."},
                     "t2": {"type": ["number", "string"],
-                           "description": "Window end (inclusive), same formats as t1."},
+                           "description": "Window end (inclusive), same formats as t1. Omit for the "
+                                          "file's own last sample, so the default is the whole file."},
                     "file": {"type": "string",
                              "description": "Limit to one loaded file, by path or unique basename "
                                             "(see list_files). Omit to screen every loaded file."},
+                    "kind": {"type": "string",
+                             "enum": ["analog", "enum", "text"],
+                             "description": "Only signals the viewer classifies this way (see "
+                                            "list_series 'kinds'); classified per file, so the same "
+                                            "name can differ between files. Unchanged counts are then "
+                                            "counted within the filter too."},
+                    "prefix": {"type": "string",
+                               "description": "Only signals whose name starts with this string "
+                                              "(e.g. 'mpc_ctrl_'), same counting rule as 'kind'."},
                     "limit": {"type": "integer",
                               "description": f"Max rows and max unchanged names, default {MCP_MAX_CHANGED_SERIES}."},
                     "include_unchanged": {"type": "boolean",
@@ -3066,7 +3077,6 @@ class McpBridge(QObject):
                     "time_format": {"type": "string",
                                     "description": "'unix' (default) or 'iso' for the returned times."},
                 },
-                "required": ["t1", "t2"],
                 "additionalProperties": False,
             },
             self._tool_find_changes,
@@ -3584,9 +3594,16 @@ class McpBridge(QObject):
             raise ValueError(f"'{name}' must be a number (Unix seconds) or an ISO 8601 string")
         return float(value)
 
-    def _window_args(self, args):
-        t1, t2 = self._window_time(args.get("t1"), "t1"), self._window_time(args.get("t2"), "t2")
-        if t1 > t2:
+    def _window_args(self, args, optional=False):
+        """The requested window as Unix seconds.
+
+        With optional=True a missing bound stays None so the caller can default it per
+        file; the bounds are still validated against each other when both are present.
+        """
+        first, second = args.get("t1"), args.get("t2")
+        t1 = None if optional and first is None else self._window_time(first, "t1")
+        t2 = None if optional and second is None else self._window_time(second, "t2")
+        if t1 is not None and t2 is not None and t1 > t2:
             raise ValueError(f"t1 ({t1}) must be <= t2 ({t2})")
         return t1, t2
 
@@ -3614,9 +3631,27 @@ class McpBridge(QObject):
         return (int(index.searchsorted(self._to_ns(t1), side="left")),
                 int(index.searchsorted(self._to_ns(t2), side="right")))
 
+    def _series_kind(self, path, column):
+        """The viewer's classification for one signal, as list_series reports it."""
+        state = self.viewer.series.get((path, column))
+        return state.kind if state is not None else "analog"
+
+    def _passes_filters(self, path, column, kind, prefix):
+        """find_changes' name filter; 'kind' is per file, so it is looked up per file."""
+        if prefix is not None and not str(column).startswith(prefix):
+            return False
+        return kind is None or self._series_kind(path, column) == kind
+
     def _tool_find_changes(self, args):
-        t1, t2 = self._window_args(args)
+        """Screen which signals moved; t1/t2 omitted means the file's own sampled range."""
+        t1, t2 = self._window_args(args, optional=True)
         fmt, _tz = self._time_formatter(args)
+        kind = args.get("kind")
+        if kind is not None and kind not in ("analog", "enum", "text"):
+            raise ValueError("'kind' must be one of 'analog', 'enum', 'text'")
+        prefix = args.get("prefix")
+        if prefix is not None and (not isinstance(prefix, str) or not prefix):
+            raise ValueError("'prefix' must be a non-empty string")
         requested = args.get("file")
         targets = [self._resolve_file(requested)] if requested else list(self.viewer.dataframes)
         limit = self._positive_int(args.get("limit", MCP_MAX_CHANGED_SERIES), "limit")
@@ -3624,35 +3659,49 @@ class McpBridge(QObject):
         want_unchanged = single and bool(args.get("include_unchanged", False))
 
         files, moved, unchanged, still = [], [], 0, []
+        first, last = None, None
         for path in targets:
             df = self.viewer.dataframes[path]
-            start, stop = self._window_slice(df, t1, t2)
+            file_t1 = t1 if t1 is not None else float(df.index[0]) / 1e9
+            file_t2 = t2 if t2 is not None else float(df.index[-1]) / 1e9
+            start, stop = self._window_slice(df, file_t1, file_t2)
             window = df.iloc[start:stop]
-            files.append({"file": path, "samples": int(len(window))})
+            files.append({"file": path, "t1": fmt(file_t1), "t2": fmt(file_t2),
+                          "samples": int(len(window))})
+            first = file_t1 if first is None else min(first, file_t1)
+            last = file_t2 if last is None else max(last, file_t2)
 
             if len(window) < 2:
-                unchanged += int(df.shape[1])
-                if want_unchanged:
-                    still.extend(str(c) for c in df.columns)
+                for col in df.columns:
+                    if not self._passes_filters(path, col, kind, prefix):
+                        continue
+                    unchanged += 1
+                    if want_unchanged:
+                        still.append(str(col))
                 continue
 
             # Per-column comparison keeps each column in its native dtype; going through
             # to_numpy() here would box 40M+ elements into one object array.
             # NaN vs NaN did not change; everything else compares by value.
             for col, count in zip(df.columns, _changed_counts(window)):
+                if not self._passes_filters(path, col, kind, prefix):
+                    continue
                 count = int(count)
                 if count == 0:
                     unchanged += 1
                     if want_unchanged:
                         still.append(str(col))
                     continue
-                ss = self.viewer.series.get((path, col))
                 moved.append({"file": path, "column": str(col),
-                              "kind": ss.kind if ss is not None else "analog",
-                              "changed": count})
+                              "kind": self._series_kind(path, col), "changed": count})
 
-        moved.sort(key=lambda row: -row["changed"])
-        out = {"t1": fmt(t1), "t2": fmt(t2), "tz": _offset_text(self.viewer.x_axis.utcOffset),
+        if first is None:
+            # Nothing loaded: report the window that was asked for, or say so.
+            if t1 is None or t2 is None:
+                raise ValueError("no files are loaded; call load_files first")
+            first, last = t1, t2
+        moved.sort(key=lambda row: (-row["changed"], row["file"], row["column"]))
+        out = {"t1": fmt(first), "t2": fmt(last), "tz": _offset_text(self.viewer.x_axis.utcOffset),
                "files": files, "changed_series": len(moved), "unchanged_series": unchanged,
                "truncated": len(moved) > limit, "series": moved[:limit]}
         if want_unchanged:

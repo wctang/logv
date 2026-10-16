@@ -54,6 +54,38 @@ class _FleetWindowReader:
         return self._runs[id(df)]
 
 
+class _ChangesReader:
+    """Just enough of McpBridge to run find_changes without a viewer.
+
+    Two files of four samples 1 s apart from 0: 'a.csv' (counter 0..3, state ready→halt,
+    flag x→y) and 'b.csv' (counter all zero, i.e. constant).
+    """
+    _to_ns = staticmethod(McpBridge._to_ns)
+    _window_args = McpBridge._window_args
+    _window_time = McpBridge._window_time
+    _window_slice = McpBridge._window_slice
+    _time_formatter = McpBridge._time_formatter
+    _resolve_file = McpBridge._resolve_file
+    _positive_int = staticmethod(McpBridge._positive_int)
+    _series_kind = McpBridge._series_kind
+    _passes_filters = McpBridge._passes_filters
+
+    def __init__(self):
+        index = pd.Index([0, 1, 2, 3], dtype="int64") * 1_000_000_000
+        self._a = pd.DataFrame({"counter": [0, 1, 2, 3], "flag": ["x", "x", "y", "y"],
+                                "state": ["ready", "ready", "halt", "halt"]}, index=index)
+        self._b = pd.DataFrame({"counter": [0, 0, 0, 0]}, index=index)
+
+        def kind(name):
+            return types.SimpleNamespace(kind=name)
+
+        self.viewer = types.SimpleNamespace(
+            dataframes={"a.csv": self._a, "b.csv": self._b},
+            series={("a.csv", "counter"): kind("analog"), ("a.csv", "flag"): kind("enum"),
+                    ("a.csv", "state"): kind("enum"), ("b.csv", "counter"): kind("analog")},
+            x_axis=types.SimpleNamespace(utcOffset=0))
+
+
 class McpRegressions(unittest.TestCase):
     def test_fleet_debounce_matches_per_file_runs(self):
         times = pd.Index([0, 1, 2, 3, 4], dtype="int64") * 1_000_000_000
@@ -92,6 +124,54 @@ class McpRegressions(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             McpBridge._tool_get_window(reader, dict(plain, tolerance_s=5))
         self.assertIn("only applies with fleet=true", str(ctx.exception))
+
+    def test_find_changes_defaults_to_the_whole_file(self):
+        reader = _ChangesReader()
+        both = McpBridge._tool_find_changes(reader, {})
+        self.assertEqual((both["t1"], both["t2"]), (0.0, 3.0))
+        self.assertEqual([f["samples"] for f in both["files"]], [4, 4])
+        self.assertEqual([(f["file"], f["t1"], f["t2"]) for f in both["files"]],
+                         [("a.csv", 0.0, 3.0), ("b.csv", 0.0, 3.0)])
+        self.assertEqual(both["changed_series"], 3)
+        self.assertEqual(both["unchanged_series"], 1)          # b.csv counter never moved
+        self.assertEqual([row["column"] for row in both["series"]], ["counter", "flag", "state"])
+
+        one = McpBridge._tool_find_changes(reader, {"file": "a.csv", "t1": 2, "t2": 3})
+        self.assertEqual((one["t1"], one["t2"]), (2.0, 3.0))
+        self.assertEqual([f["samples"] for f in one["files"]], [2])
+        self.assertEqual([(row["column"], row["changed"]) for row in one["series"]],
+                         [("counter", 1)])
+        self.assertEqual(one["unchanged_series"], 2)
+
+    def test_find_changes_filters_by_kind_and_prefix(self):
+        reader = _ChangesReader()
+        enums = McpBridge._tool_find_changes(reader, {"file": "a.csv", "kind": "enum"})
+        self.assertEqual([row["column"] for row in enums["series"]], ["flag", "state"])
+        self.assertEqual(enums["unchanged_series"], 0)          # counted inside the filter
+        self.assertEqual(McpBridge._tool_find_changes(reader, {"file": "a.csv", "kind": "text"}),
+                         dict(enums, series=[], changed_series=0, unchanged_series=0))
+
+        prefixed = McpBridge._tool_find_changes(reader, {"file": "a.csv", "prefix": "coun"})
+        self.assertEqual([(row["column"], row["kind"]) for row in prefixed["series"]],
+                         [("counter", "analog")])
+        self.assertEqual(prefixed["unchanged_series"], 0)
+        asked = McpBridge._tool_find_changes(reader, {"file": "a.csv", "prefix": "coun",
+                                                      "include_unchanged": True})
+        self.assertEqual((asked["series"], asked["unchanged_columns"]),
+                         (prefixed["series"], []))
+        for bad in ({"kind": "bogus"}, {"prefix": ""}, {"prefix": 5}):
+            with self.assertRaises(ValueError):
+                McpBridge._tool_find_changes(reader, dict({"file": "a.csv"}, **bad))
+
+    def test_find_changes_without_loaded_files(self):
+        reader = _ChangesReader()
+        reader.viewer.dataframes = {}
+        with self.assertRaises(ValueError) as ctx:
+            McpBridge._tool_find_changes(reader, {})
+        self.assertIn("no files are loaded", str(ctx.exception))
+        explicit = McpBridge._tool_find_changes(reader, {"t1": 0, "t2": 4})
+        self.assertEqual((explicit["files"], explicit["changed_series"], explicit["t2"]),
+                         ([], 0, 4.0))
 
     def test_http_rejects_oversized_and_bad_lengths_then_stays_usable(self):
         server = McpHttpServer(_EmptyBridge(), 0)

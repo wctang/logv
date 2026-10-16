@@ -56,7 +56,7 @@ flowchart LR
 | `load_files(paths)` | `load_csv_files`（idempotent，失敗列進 `failed[].reason`） | ✅ Phase 1 |
 | `list_files()` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
 | `list_series(file?, detail?)` | `dataframes` + `series` + `active_text_series`；`kinds` / `plotted` / `labels` / `text_tracked`，`values`（enum 值清單）、多檔 `same_as` 去重、`kind_conflicts`；`detail=true` 另附 `facts`（`distinct` / `changes` / `constant` / `duplicate_of` / `same_timing_as` / `value_pairs`） | ✅ |
-| `find_changes(t1, t2, file?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數 | ✅ |
+| `find_changes(file?, t1?, t2?, kind?, prefix?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數；`t1` / `t2` 省略＝該檔自己的取樣範圍（全檔），每檔回報 `t1` / `t2` / `samples`；`kind` / `prefix` 過濾，未變動計數一併限定在過濾內 | ✅ |
 | `get_window(file?, column?, columns?, t1, t2, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 五種可指定模式（`segments` / `transitions` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
 | `find_text(pattern, regex?, ignore_case?, file?, columns?, t1?, t2?, limit?, time_format?)` | 對窗內去重後的字串值比對；回每欄命中數 / 去重命中值 / 前 N 筆 `[t, file, column, value]` | ✅ |
 | `search_text(q, limit?, time_format?)` | `search_input.setText` + `search_global_text()`（驅動 GUI 搜尋表，`q` 是 regex） | ✅ |
@@ -82,7 +82,7 @@ flowchart LR
 - **預算規則**：任何形式裝不下 `max_points` 就轉 `dense`（預設 `MCP_MAX_WINDOW_POINTS`(500)、上限 `MCP_WINDOW_POINT_CAP`(5000)）。兩個例外：`summary` 限制群組列數並標 `groups_truncated`（`group_count` 永遠完整），`aggregate` 超預算回**參數錯誤並附最小可行的 `every`**（桶數由呼叫端決定，靜默截斷會藏掉該模式的意義）。
 - **`min_duration`（去抖動）**：短於 N 秒的區段丟棄、由前一段延伸覆蓋，去抖後相鄰同值再合併，回報 `segments_before` 以示透明；**所有模式皆適用**。`drop_dominant` 只保留非最長值區間，僅 `segments` 適用。
 - **`window_too_small`**：窗內樣本數 < 2（含空窗、單樣本、`t1 == t2` 落在樣本旁）時附旗標；單樣本仍回該值。
-- **`find_changes` 的 `unchanged_columns`**：`unchanged_series`（計數）永遠回；**名稱清單需 `include_unchanged: true`**，且只在單一檔案時提供，並受 `limit` 上限。
+- **`find_changes` 的視窗與過濾**：`t1` / `t2` 省略＝該檔自己的 first / last sample（全檔）；`kind`（viewer 的分類，per file）與 `prefix`（欄名前綴）同時作用於 `series` 與 `unchanged_series`。`unchanged_series`（計數）永遠回；**名稱清單需 `include_unchanged: true`**（只在單一檔案時提供），並受 `limit` 上限。排序為變化次數遞減，同數時依 `file` / `column`。
 - **`find_text` 只比對窗內去重後的值**：literal 為預設，`regex=true` 才編譯；防護為 pattern 長度上限 200、巢狀量詞啟發式拒絕、逐值 try/except、5 s 總時限。每欄最多取 `limit` 筆後全域排序，故 `matches` 是時間序樣本、完整命中數在 `series[].count`。
 - **`fleet`**：僅多檔、單 `column`、`segments` / `transitions` 適用；各檔 run 依（值、起點落在 `tolerance_s` 內，預設 `MCP_FLEET_TOLERANCE_S` = 1.0 s）聚類，受 `max_points` 預算並標 `fleet_truncated`；`tolerance_s` 無 `fleet` 時回錯；不支援 `summary` / `aggregate` / `snapshot`（跨檔約化語義未定義，明確回錯而非隱性降級）。
 - **`load_files` 的載入透明度**：每檔附上表列欄位，必要時附 `timestamp_ambiguous`（解析後範圍落在 1990–2100 之外）；`failed[].reason` 是真正的例外字串（單欄 CSV → `ValueError: no data columns…`）。`list_series` 第一次讀一檔會替每欄做一次全欄 distinct 計數（125 欄約 0.5 s，在 GUI thread），之後由 `SeriesState` / `file_stats_cache` 快取；失效點為 `load_csv_files` / `remove_file` / `remove_all_files` / `create_computed_series`。
@@ -103,12 +103,6 @@ flowchart LR
 
 ## 待辦
 
-### A. 文件與導入門檻
-
-| # | 項目 | 說明 |
-|---|---|---|
-| ★N3 | 補工具最小可用呼叫範例與必填參數 | `find_changes` 的 `t1` / `t2` 在 schema 是 `required`（已核對），但 SKILL.md 範例暗示可省；`summary` 必須帶 `group_by`。 |
-
 ### B. 異常總覽
 
 | # | 項目 | 說明（含證據） |
@@ -120,11 +114,10 @@ flowchart LR
 
 | # | 項目 | 說明 |
 |---|---|---|
-| ★N4 | `find_changes` 預設整檔範圍 + 過濾 | `t1` / `t2` 目前必填；預設為檔案起訖可省一次呼叫；全檔掃描一次回 125 欄會被截斷，需要 `kind` / 欄名前綴過濾（`limit` 已有） |
 | ★N5 | 長文字欄位的 token / diff 模式 | `alarm_data` 的 `transitions` 每次回完整前後字串且為累積式，輸出巨大 → `diff`（只回新增 / 移除的 token）或依括號群組的結構性 `tokens`。**只做字串分段、不解讀語意**（與 R1 對齊） |
 | ★N13 | `batch --out-dir DIR`（N6 的具體化） | 單 batch 把 3 支 `transitions` 放同一呼叫時，單一 JSONL 行約 150 KB，被 stdout 傳輸截斷 → 每個結果寫獨立檔，stdout 只打 stub `{tool, ok, rows, file}` |
 | N6 | 輸出分頁或寫檔 | 大結果被截斷只能自行導向檔案：加 `max_items` / `offset`，或 client `--out file`（與 N13 並行做） |
-| N14 | `find_changes` 補 `sample_start` / `sample_end` | per-file 目前只回 `samples`（`logplot.py:3631`）；`get_window` 已回兩者（`:3850`）。做密度 / gap 二分定位時每步可省一次 `get_window` |
+| N14 | `find_changes` 補 `sample_start` / `sample_end` | per-file 目前只回 `samples`（`logplot.py:3669`）；`get_window` 已回兩者（`:3899`）。做密度 / gap 二分定位時每步可省一次 `get_window` |
 
 ### D. 語意對映（需決議）
 
