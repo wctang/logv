@@ -128,7 +128,6 @@ flowchart LR
 | # | 項目 | 說明 |
 |---|---|---|
 | ★N5 | 長文字欄位的 token / diff 模式 | `alarm_data` 的 `transitions` 每次回完整前後字串且為累積式，輸出巨大 → `diff`（只回新增 / 移除的 token）或依括號群組的結構性 `tokens`。**只做字串分段、不解讀語意**（與 R1 對齊） |
-| N14 | `find_changes` 補 `sample_start` / `sample_end` | per-file 目前只回 `samples`（`logplot.py:3669`）；`get_window` 已回兩者（`:3899`）。做密度 / gap 二分定位時每步可省一次 `get_window` |
 
 ### D. 語意對映（需決議）
 
