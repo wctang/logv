@@ -14,8 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
 from logplot import (ClientError, McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS,
-                     MCP_MAX_REQUEST_BYTES, SeriesState, _fleet_rows, _result_name,
-                     _result_rows, _spill_result, _step_direction, _turn_rows, parse_arguments)
+                     MCP_MAX_REQUEST_BYTES, SeriesState, _diff_cells, _fleet_rows,
+                     _result_name, _result_rows, _spill_result, _step_direction, _turn_rows,
+                     parse_arguments)
 
 
 class _WindowReader:
@@ -352,6 +353,71 @@ class ArgumentsAndWindows(unittest.TestCase):
         self.assertEqual(
             SeriesState._classify(_Column(blank, "unused", False)),
             ("enum", 0, "0 distinct values < NUMERIC_ENUM_THRESHOLD 3"))
+
+
+class _TextWindowReader:
+    """Just enough of McpBridge to run _window_one on a text column without a viewer."""
+
+    _positive_int = staticmethod(McpBridge._positive_int)
+    _to_ns = staticmethod(McpBridge._to_ns)
+    _window_args = McpBridge._window_args
+    _window_time = McpBridge._window_time
+    _window_slice = McpBridge._window_slice
+    _time_formatter = McpBridge._time_formatter
+    _window_options = McpBridge._window_options
+    _dense_window = McpBridge._dense_window
+
+    def __init__(self, values):
+        index = pd.Index(range(len(values)), dtype="int64") * 1_000_000_000
+        self.df = pd.DataFrame({"msg": values}, index=index)
+        self.viewer = types.SimpleNamespace(
+            series={}, x_axis=types.SimpleNamespace(utcOffset=0))
+
+    def window(self, column="msg", **args):
+        opts = self._window_options(args, 0.0, float(len(self.df)))
+        fmt, _tz = self._time_formatter(args)
+        return McpBridge._window_one(self, "f.csv", self.df, column, 0.0,
+                                     float(len(self.df) - 1), fmt, opts)
+
+
+class DiffRows(unittest.TestCase):
+    def test_diff_cells_trim_the_shared_head_and_tail(self):
+        self.assertEqual(_diff_cells(None, "abc"), ("abc", None))
+        self.assertEqual(_diff_cells("abc", None), (None, "abc"))
+        self.assertEqual(_diff_cells(None, None), (None, None))
+        self.assertEqual(_diff_cells("", "x"), ("x", ""))
+        self.assertEqual(_diff_cells("a", "ab"), ("b", ""))
+        self.assertEqual(_diff_cells("ab", "a"), ("", "b"))
+        self.assertEqual(_diff_cells("AAB", "AAC"), ("C", "B"))
+        self.assertEqual(_diff_cells("same", "same"), ("", ""))
+        self.assertEqual(_diff_cells("ready", "playing"), ("playing", "ready"))
+        old = "(i:0 o:1 s:0.1 m:Halt command received)"
+        self.assertEqual(_diff_cells(old, old + "(i:8 o:3 m:PLC has alarm)"),
+                         ("(i:8 o:3 m:PLC has alarm)", ""))
+
+    def test_diff_mode_reports_only_the_change(self):
+        first = "(i:0 o:1 s:0.1 m:Halt command received)"
+        additions = ["(i:8 o:3 s:8.3 m:PLC has alarm)", "(i:12 o:5 s:12.5 m:E-STOP)"]
+        growth = [first]
+        for part in additions:
+            growth.append(growth[-1] + part)            # how alarm_data accumulates
+        reader = _TextWindowReader(growth)
+        window = reader.window(mode="diff")
+        self.assertEqual(window["mode"], "diff")
+        self.assertEqual([row[1:] for row in window["diff"]],
+                         [[first, None]] + [[part, ""] for part in additions])
+        self.assertEqual([row[0] for row in window["diff"]], [0.0, 1.0, 2.0])
+
+        segments = reader.window(mode="segments")["segments"]
+        self.assertEqual([row[1] for row in segments], growth)   # the same values, restated
+        self.assertLess(len(json.dumps(window["diff"])), len(json.dumps(segments)))
+
+    def test_diff_needs_text(self):
+        numeric = _TextWindowReader([1.0, 2.0, 3.0])
+        with self.assertRaises(ValueError) as ctx:
+            numeric.window(column="msg", mode="diff")
+        self.assertIn("compares text values", str(ctx.exception))
+        self.assertIn("'segments' or 'turns'", str(ctx.exception))
 
 
 class McpRegressions(unittest.TestCase):

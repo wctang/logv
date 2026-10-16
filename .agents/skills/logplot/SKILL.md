@@ -299,6 +299,11 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    so an hour of a counter is a handful of rows: the ramp ends and the resets, with the
    exact times. Read `turns` first to see the shape, then `segments` on the stretch that
    matters.
+   For a text column that accumulates (`alarm_data` appends one `(…)` group per alarm),
+   `mode: "diff"` answers with `[t, added, removed]` — only what came and what went, with
+   the unchanged head and tail trimmed off — so the same text is not restated on every
+   row. It is plain text trimming: the deltas can start mid-group, and reassembling the
+   full value means appending `added` to the previous row's value.
    Across several loaded files, omit `file` (per-file entries) or add `"fleet": true` to
    get one row per (value, start-time cluster) with `n_files` — "all N nodes halted at the
    same instant" comes back as a single row.

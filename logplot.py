@@ -3057,6 +3057,27 @@ def _turn_rows(times, values):
     return [(float(times[i]), values[i]) for i in kept]
 
 
+def _diff_cells(previous, current):
+    """(added, removed) between two text values, with the shared head and tail left out.
+
+    Pure text trimming -- nothing here reads the payload: it only knows that the new value
+    often still contains the old one, which is what makes a cumulative alarm column cheap
+    to report. A None side means "there was nothing there": added is None when the value
+    became blank, removed is None on the first change of a window.
+    """
+    if previous is None or current is None:
+        return current, previous
+    limit = min(len(previous), len(current))
+    head = 0
+    while head < limit and previous[head] == current[head]:
+        head += 1
+    tail = 0
+    while tail < limit - head and previous[-1 - tail] == current[-1 - tail]:
+        tail += 1
+    return (current[head:len(current) - tail if tail else len(current)],
+            previous[head:len(previous) - tail if tail else len(previous)])
+
+
 def _merge_equal_runs(times, values):
     """Drop runs whose value repeats the previous one (only possible after a debounce)."""
     if len(times) < 2:
@@ -3287,7 +3308,10 @@ class McpBridge(QObject):
             "'aggregate' buckets the samples by every=N seconds and reports the requested "
             "aggregates per bucket. mode 'turns' keeps only the changes where the signal turned "
             "around ([time, value, seconds since the previous turn]), so a monotone counter "
-            "comes back as its ramp ends and resets instead of one row per sample. mode "
+            "comes back as its ramp ends and resets instead of one row per sample. mode 'diff' "
+            "is for text that accumulates: each change reports only what was added and what was "
+            "removed ([time, added, removed], the shared head and tail left out), which is how a "
+            "column of concatenated alarm groups stays readable without reading them. mode "
             "'snapshot' answers a single instant instead: the last "
             "sample at or before t2, which is what t1 == t2 means and is the default then. "
             "Pass 'columns' to read several signals in one call. min_duration drops runs shorter "
@@ -3332,11 +3356,13 @@ class McpBridge(QObject):
                                                   f"max {MCP_WINDOW_POINT_CAP}. Caps group rows in "
                                                   f"'summary' and buckets in 'aggregate'."},
                     "mode": {"type": "string",
-                             "description": "'segments' (default), 'transitions', 'turns', "
+                             "description": "'segments' (default), 'transitions', 'turns', 'diff', "
                                             "'summary', 'aggregate' or 'snapshot'. 'turns' keeps "
                                             "only the changes where the signal turned around "
                                             "(a monotone ramp keeps its two ends), which is how "
-                                            "a counter fits in a handful of rows."},
+                                            "a counter fits in a handful of rows. 'diff' is for "
+                                            "text that grows: each change reports only what was "
+                                            "added and what was removed ([time, added, removed])."},
                     "group_by": {"type": "string",
                                  "description": "'transition' or 'value', required by mode "
                                                 "'summary' and only used there."},
@@ -4075,9 +4101,10 @@ class McpBridge(QObject):
         mode = args.get("mode")
         if mode is None:
             mode = "snapshot" if t1 == t2 else "segments"   # one instant is a snapshot
-        if mode not in ("segments", "transitions", "turns", "summary", "aggregate", "snapshot"):
-            raise ValueError("'mode' must be 'segments', 'transitions', 'turns', 'summary', "
-                             "'aggregate' or 'snapshot'")
+        if mode not in ("segments", "transitions", "turns", "diff", "summary", "aggregate",
+                        "snapshot"):
+            raise ValueError("'mode' must be 'segments', 'transitions', 'turns', 'diff', "
+                             "'summary', 'aggregate' or 'snapshot'")
 
         group_by = args.get("group_by")
         if mode == "summary":
@@ -4203,6 +4230,19 @@ class McpBridge(QObject):
             out["points"] = [[fmt(t), _json_value(v),
                               None if i == 0 else round(float(t - rows[i - 1][0]), 6)]
                              for i, (t, v) in enumerate(rows)]
+            return out
+
+        if mode == "diff":
+            if values.dtype.kind not in "OUS":
+                raise ValueError(f"'diff' compares text values; '{column}' is numeric "
+                                 f"-- use 'segments' or 'turns'")
+            rows = []
+            for i, (t, value) in enumerate(zip(times, seg_values)):
+                previous = None if i == 0 else _json_value(seg_values[i - 1])
+                added, removed = _diff_cells(previous, _json_value(value))
+                rows.append([fmt(t), added, removed])
+            out["mode"] = "diff"
+            out["diff"] = rows
             return out
 
         if len(times) > opts["max_points"]:

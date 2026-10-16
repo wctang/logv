@@ -58,7 +58,7 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（16 項，全部上線）
 
@@ -68,7 +68,7 @@ flowchart LR
 | `list_files()` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
 | `list_series(file?, detail?)` | `dataframes` + `series` + `active_text_series`；`kinds` / `plotted` / `labels` / `text_tracked`，`values`（enum 值清單）、**`kind_reason`**（每個 kind 的「N distinct vs 門檻」原字串）、多檔 `same_as` 去重、`kind_conflicts`；`detail=true` 另附 `facts`（`distinct` / `changes` / `constant` / `duplicate_of` / `same_timing_as` / `value_pairs`） | ✅ |
 | `find_changes(file?, t1?, t2?, kind?, prefix?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數；`t1` / `t2` 省略＝該檔自己的取樣範圍（全檔），每檔回報 `t1` / `t2` / `samples` / `sample_start` / `sample_end`（窗內實際樣本範圍，空窗時省略）；`kind` / `prefix` 過濾，未變動計數一併限定在過濾內 | ✅ |
-| `get_window(file?, column?, columns?, t1, t2, center?, span?, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 六種可指定模式（`segments` / `transitions` / `turns` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；窗可用 `t1`/`t2` 或 `center`/`span`；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
+| `get_window(file?, column?, columns?, t1, t2, center?, span?, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 七種可指定模式（`segments` / `transitions` / `turns` / `diff` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；窗可用 `t1`/`t2` 或 `center`/`span`；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
 | `find_text(pattern, regex?, ignore_case?, file?, columns?, t1?, t2?, center?, span?, limit?, time_format?)` | 對窗內去重後的字串值比對；回每欄命中數 / 去重命中值 / 前 N 筆 `[t, file, column, value]` | ✅ |
 | `search_text(q, limit?, time_format?)` | `search_input.setText` + `search_global_text()`（驅動 GUI 搜尋表，`q` 是 regex） | ✅ |
 | `get_view_range(time_format?)` | `main_vb.viewRange()`（唯讀；`main` + `right` 的 x / y） | ✅ |
@@ -91,7 +91,8 @@ flowchart LR
 - `kinds` 是 viewer 自己的繪圖分類，由 `SeriesState.kind` 單一來源計算並記憶：`enum`（右軸車道，distinct 少）／`analog`（主軸）／`text`（自由文字，只追蹤不畫）。門檻為 `STRING_TEXT_THRESHOLD`(15) 與 `NUMERIC_ENUM_THRESHOLD`(3)。**`list_series` 同時回 `kind_reason`**（與 `kinds` 同鍵、同長度）：每個分類的原字串，如 `"7 distinct strings < STRING_TEXT_THRESHOLD 15"`、`"190611 distinct values >= NUMERIC_ENUM_THRESHOLD 3"`、`"0 distinct values < NUMERIC_ENUM_THRESHOLD 3"`（全空白欄）——「為什麼這欄是 analog」不必再猜，也不用另跑一次計數。實測 125 欄檔的 list_series 檔內條目 17.7 KB（多檔同 schema 時仍只回一份 + `same_as`）。
 - **時間視窗表示法（`find_changes` / `get_window` 共用）**：變化清單 `segments: [[t, value], …]`，值的有效範圍**到下一段為止**（最後一段到 `t2`，`t2` 超過資料末筆時夾限到資料末筆並標 `held_truncated`）。區間雙端閉區間。
 - **空白（NaN）對空白算「沒變」**：物件欄與數值欄都一樣；`_unchanged_mask()` 是唯一比較規則。輸出時 NaN 一律轉 `null`，payload 必為合法 JSON（不含 `NaN` 字面值）。
-- **六種可指定的 `mode`**：`segments`（預設）／`transitions`（`[t, from, to, held_seconds]`，起始狀態 `from` 為 `null`，**每段一列**故列數＝段數；`held_seconds` 屬**新值**）／`turns`（只回變化方向反轉的點：`[t, value, 距上一個折點的秒數]`，第一列 `null`；單調斜坡只留兩端、平台不製造折點、空白樣本是邊界，字串欄回錯。**結構性、無語意**：計數器的 ramp 起訖與歸零就是它的折點）／`summary`（必須搭配 `group_by`：`transition` 或 `value`）／`aggregate`（必須搭配 `every` 秒與 `agg`，桶界線對齊 epoch，回 `buckets`）／`snapshot`（某一瞬間每欄最後一筆；`t1 == t2` 時的預設，明示的 `mode` 優先）。降級形態：`deviations`（`drop_dominant` 觸發，`[t_start, t_end, value]`）與 `dense`（超預算摘要，數值欄 distinct ≤ `MCP_MAX_DISTINCT_VALUES`(20) 時附 `values`）。
+- **七種可指定的 `mode`**：`segments`（預設）／`transitions`（`[t, from, to, held_seconds]`，起始狀態 `from` 為 `null`，**每段一列**故列數＝段數；`held_seconds` 屬**新值**）／`turns`（只回變化方向反轉的點：`[t, value, 距上一個折點的秒數]`，第一列 `null`；單調斜坡只留兩端、平台不製造折點、空白樣本是邊界，字串欄回錯。**結構性、無語意**：計數器的 ramp 起訖與歸零就是它的折點）／`diff`（累積式文字的增刪：`[t, added, removed]`，只留共同頭尾以外的部分；`added`/`removed` 為 `null` 表示「那一側不存在」（首列沒有前值、或新值變空白），`""` 表示那一側有值但沒變動；**純文字修剪、不切 token、不讀 payload 文法**（與 R1 一致）。數值欄回錯）／`summary`（必須搭配 `group_by`：`transition` 或 `value`）／`aggregate`（必須搭配 `every` 秒與 `agg`，桶界線對齊 epoch，回 `buckets`）／`snapshot`（某一瞬間每欄最後一筆；`t1 == t2` 時的預設，明示的 `mode` 優先）。降級形態：`deviations`（`drop_dominant` 觸發，`[t_start, t_end, value]`）與 `dense`（超預算摘要，數值欄 distinct ≤ `MCP_MAX_DISTINCT_VALUES`(20) 時附 `values`）。
+- **`diff` 的實測（105 檔 `alarm_data` 全檔，48 列）**：`transitions` 12 547 B → `diff` **6 218 B（−50%）**；對 `segments`（6 662 B）只小 7%——`transitions` 的浪費是結構性的（每個值同時當 `from` 與 `to` 寫兩次），`diff` 正好把它去掉，而 delta 本身仍可能很長（整段被換掉時兩側都要寫）。真正要再往下壓只剩「字典式 tokens」（相異組只寫一次、其後引用；本例 20 組 ≈ 995 B）——那需要一條切分規則（如 `)(` 邊界）並讓呼叫端解引用，屬於對 payload 結構的主張，暫不採用。delta 是**文字片段**，可能從某一組中間切開；要還原完整值就把 `added` 接在前一列的值後面。
 - **預算規則**：任何形式裝不下 `max_points` 就轉 `dense`（預設 `MCP_MAX_WINDOW_POINTS`(500)、上限 `MCP_WINDOW_POINT_CAP`(5000)）。三個例外：`summary` 限制群組列數並標 `groups_truncated`（`group_count` 永遠完整）；`aggregate` 超預算回**參數錯誤並附最小可行的 `every`**（桶數由呼叫端決定，靜默截斷會藏掉該模式的意義）；`turns` 先算折點才看預算（實測 1 h 窗的 `mpc_ctrl_t_play`：11 964 樣本 / 8 071 次變化 → **18 列 / 950 B**，三次歸零時間與 pandas 獨立計算逐毫秒相符；若折點本身超過 `max_points` 才轉 `dense`）。
 - **`min_duration`（去抖動）**：短於 N 秒的區段丟棄、由前一段延伸覆蓋，去抖後相鄰同值再合併，回報 `segments_before` 以示透明；**所有模式皆適用**。`drop_dominant` 只保留非最長值區間，僅 `segments` 適用。
 - **`window_too_small`**：窗內樣本數 < 2（含空窗、單樣本、`t1 == t2` 落在樣本旁）時附旗標；單樣本仍回該值。
@@ -123,18 +124,12 @@ flowchart LR
 | ★N12 | gap 偵測（N7 空窗項的具體化） | `list_files` 給 `largest_gap_s` 但不給位置；案例 D 靠 `alarm_data` 恰好跨 gap、其 held 與 `largest_gap_s` 完全相等才定位到 00:31:40→06:46:22——換一份沒有跨 gap 字串的 log 就無從下手。建議 `list_files` 加選參 `gap_threshold_s` 回傳 `[{t_before, t_after, gap_s}]`（算 `largest_gap_s` 時已掃過 timestamp 欄，增量成本低），或獨立 `find_gaps`（`t1` / `t2`、`min_gap_s`、`limit`） |
 | N7 | 異常總覽工具 | 列出 text 欄的 distinct 值與首次出現時間（`find_text` 只能事後猜 pattern）；空窗清單見 N12 |
 
-### C. 輸出可讀性
-
-| # | 項目 | 說明 |
-|---|---|---|
-| ★N5 | 長文字欄位的 token / diff 模式 | `alarm_data` 的 `transitions` 每次回完整前後字串且為累積式，輸出巨大 → `diff`（只回新增 / 移除的 token）或依括號群組的結構性 `tokens`。**只做字串分段、不解讀語意**（與 R1 對齊） |
-
 ### D. 語意對映（需決議）
 
 | # | 項目 | 說明 |
 |---|---|---|
 | N15 | `load_signal_list` tool（或修正 skill 文字） | SKILL.md 說「意義來自 loaded SignalList」，但 16 個 tool 無載入入口——文件承諾了、能力不存在（案例 D 的 `servo_alarm_code` `95.5` vs `95.3`、mode 數字碼只能留「待查」）。建議加 `load_signal_list(path)`（或 `list_series` 加 `signal_list` 參數）把 enum 值對映 label；順帶讓低基數 **text** 欄（`alarm_data` 17 個相異字串）也回 distinct values（目前只有 enum 有 `values`） |
-| R1 | 語意相關的既有決議 | enum `labels` 碼表不內建（以 `values` + 使用者 / SignalList 補語意）；`alarm_data` 不解析內容文法（N5 只做結構性分段）；`kind` 單檔門檻誤標只報不統一；「呼叫端覆寫 `kind`」不採納 |
+| R1 | 語意相關的既有決議 | enum `labels` 碼表不內建（以 `values` + 使用者 / SignalList 補語意）；`alarm_data` 不解析內容文法（**已以 `mode="diff"` 落地**：只做文字增刪、不切 token、不解讀 `i:`/`o:`/`s:`/`m:`）；`kind` 單檔門檻誤標只報不統一；「呼叫端覆寫 `kind`」不採納 |
 
 ### F. 小改
 
