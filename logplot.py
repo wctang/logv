@@ -449,7 +449,7 @@ from PySide6.QtCore import Qt, QObject, Signal, QBuffer, QIODevice
 import pyqtgraph as pg
 from pyqtgraph import PlotWidget, DateAxisItem, PlotDataItem
 
-VERSION = "20261014"
+VERSION = "20261016"
 
 # How a series is drawn, decided by counting the distinct values of its whole column
 # (see SeriesState.kind). A string column with >= STRING_TEXT_THRESHOLD distinct values is
@@ -468,6 +468,7 @@ MCP_MAX_SERIES_PER_FILE = 400  # cap on names list_series returns per file
 MCP_MAX_WINDOW_POINTS = 500    # default segment budget for get_window
 MCP_WINDOW_POINT_CAP = 5000    # hard cap on that budget
 MCP_MAX_CHANGED_SERIES = 500   # default cap on find_changes rows
+MCP_MAX_GAPS = 200             # per-file cap on the gaps list_files reports
 MCP_MAX_DISTINCT_VALUES = 20   # cap on the value distribution of a dense string window
 MCP_MAX_VALUE_PAIRS = 32       # cap on the value correspondences list_series reports
 MCP_MAX_RELATED_SERIES = 8     # cap on the same-timing names list_series reports per column
@@ -994,6 +995,26 @@ def _scan_loaded_file(df):
         "changes": dict(zip(names, counts)),        # the rest is for list_series detail
         "signatures": dict(zip(names, signatures)),
     }
+
+
+def _index_gaps(index, threshold_s):
+    """(t_before, t_after, gap_s) triples, in index order, for every spacing wider than
+    threshold_s.
+
+    Times are Unix seconds and gap_s is the very float the median/max are computed from,
+    so the widest triple always agrees with the scan's largest_gap_s. The comparison is
+    strict: a gap equal to the threshold does not count, which is what lets a caller pass
+    back the largest_gap_s it just read and get nothing without a new pass.
+    """
+    if len(index) < 2:
+        return []
+    gaps = np.diff(index) / 1e9
+    pos = np.flatnonzero(gaps > threshold_s)
+    if not len(pos):
+        return []
+    before = (index[pos] / 1e9).tolist()
+    after = (index[pos + 1] / 1e9).tolist()
+    return list(zip(before, after, gaps[pos].tolist()))
 
 
 # What list_files reports out of that scan; list_series detail uses the two extra keys.
@@ -1661,6 +1682,18 @@ class CSVPlotViewer(QMainWindow):
         """The part of that scan list_files reports; list_series detail reads the rest."""
         scan = self.file_scan(path)
         return {key: scan[key] for key in _FILE_SUMMARY_KEYS}
+
+    def file_gaps(self, path, threshold_s):
+        """(t_before, t_after, gap_s) triples for one loaded file, for the gaps wider than
+        threshold_s seconds.
+
+        The cached scan already knows the largest gap, so a threshold at or above it is
+        answered from the cache without a pass over the index.
+        """
+        largest = self.file_scan(path)["largest_gap_s"]
+        if largest is None or threshold_s >= largest:
+            return []
+        return _index_gaps(self.dataframes[path].index.to_numpy(), threshold_s)
 
     def load_signallist_files(self, file_paths, file_item):
         signallist = {}
@@ -3217,13 +3250,22 @@ class McpBridge(QObject):
         self._add_tool(
             "list_files",
             "List the log files currently loaded in the viewer, with row/column counts and "
-            "time range (Unix seconds unless time_format is 'iso'). Files stay loaded until "
+            "time range (Unix seconds unless time_format is 'iso'). With gap_threshold_s, "
+            "each file also reports where its timestamp gaps are. Files stay loaded until "
             "the human removes them.",
             {"type": "object",
              "properties": {
                  "time_format": {"type": "string",
                                  "description": "'unix' (default) or 'iso' for the returned "
                                                 "start/end times."},
+                 "gap_threshold_s": {"type": "number",
+                                     "description": "Also report, per file, the gaps in the "
+                                                    "timestamp index strictly wider than this "
+                                                    "many seconds, as gaps: "
+                                                    "[{t_before, t_after, gap_s}] widest "
+                                                    "first, with gap_count (always complete) "
+                                                    "and gaps_truncated. Locates the gaps "
+                                                    "that largest_gap_s only sizes."},
              },
              "additionalProperties": False},
             self._tool_list_files,
@@ -3738,11 +3780,41 @@ class McpBridge(QObject):
         return {"loaded": loaded, "failed": failed,
                 "tz": _offset_text(self.viewer.x_axis.utcOffset)}
 
+    def _gap_fields(self, path, threshold, fmt):
+        """What list_files adds for one file when gap_threshold_s was given.
+
+        The gaps wider than the threshold, widest first. The list is capped, so the full
+        count travels alongside it and a truncation stays visible.
+        """
+        gaps = self.viewer.file_gaps(path, threshold)
+        if not gaps:
+            return {"gap_count": 0}
+        gaps.sort(key=lambda gap: gap[2], reverse=True)
+        fields = {
+            "gap_count": len(gaps),
+            "gaps": [{"t_before": fmt(before), "t_after": fmt(after),
+                      "gap_s": float(width)}
+                     for before, after, width in gaps[:MCP_MAX_GAPS]],
+        }
+        if len(gaps) > MCP_MAX_GAPS:
+            fields["gaps_truncated"] = True
+        return fields
+
     def _tool_list_files(self, args):
         fmt, _tz = self._time_formatter(args)
-        return {"files": [self._describe_file(path, df, fmt)
-                          for path, df in self.viewer.dataframes.items()],
-                "tz": _offset_text(self.viewer.x_axis.utcOffset)}
+        threshold = args.get("gap_threshold_s")
+        if threshold is not None:
+            if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                        or not np.isfinite(threshold) or threshold <= 0):
+                raise ValueError("'gap_threshold_s' must be a positive number of seconds")
+            threshold = float(threshold)
+        files = []
+        for path, df in self.viewer.dataframes.items():
+            entry = self._describe_file(path, df, fmt)
+            if threshold is not None:
+                entry.update(self._gap_fields(path, threshold, fmt))
+            files.append(entry)
+        return {"files": files, "tz": _offset_text(self.viewer.x_axis.utcOffset)}
 
     def _tool_list_series(self, args):
         requested = args.get("file")

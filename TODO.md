@@ -1,6 +1,6 @@
 # TODO — logplot MCP server（外部 agent 控制介面）
 
-狀態（2026-10-16 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。
+狀態（2026-10-16 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**；N12（gap 偵測）已落地——`list_files` 加 `gap_threshold_s`。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。
 
 - 本檔只保留**決策、硬限制、介面契約、待辦、風險**。完成紀錄（Phase 1/2、Phase 2.5 的 W1–W11、M1–M5 里程碑、方案 1 落地與驗證）已移除，細節查 git 歷史（2026-10-16 之前的版本）。
 - 待辦編號沿用已併入本檔的 `suggest.md` 的 `N#` / `R#`（該檔已刪除，編號仍是雙方共同語彙）。★ ＝ 建議先做。
@@ -58,14 +58,14 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`）、`list_files` / `load_files` 的 `time_format`（時間轉 ISO、持續時間不受影響、失敗原因），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`）、`list_files` / `load_files` 的 `time_format`（時間轉 ISO、持續時間不受影響、失敗原因）、`list_files` 的 `gap_threshold_s`（嚴格門檻、最寬在前、`gap_count` / 上限截斷、時間跟 `time_format` 而寬度不跟、參數驗證），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（16 項，全部上線）
 
 | 工具 | 接到哪裡 | 狀態 |
 |---|---|---|
 | `load_files(paths, time_format?)` | `load_csv_files`（idempotent，失敗列進 `failed[].reason`；`start`/`end` 受 `time_format` 影響） | ✅ |
-| `list_files(time_format?)` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache` | ✅ |
+| `list_files(time_format?, gap_threshold_s?)` | `dataframes` + 逐檔透明度欄位（`timestamp_column` / `timestamp_parse` / `monotonic` / `duplicate_timestamps` / `sampling_median_s` / `largest_gap_s` / `constant_count` / `constant_columns`），慢掃描走 `file_stats_cache`；`gap_threshold_s` 另附逐檔 `gaps: [{t_before, t_after, gap_s}]`（大於門檻的 gap、最寬在前、每檔上限 `MCP_MAX_GAPS`(200)，`gap_count` 永遠完整、超限標 `gaps_truncated`） | ✅ |
 | `list_series(file?, detail?)` | `dataframes` + `series` + `active_text_series`；`kinds` / `plotted` / `labels` / `text_tracked`，`values`（enum 值清單）、**`kind_reason`**（每個 kind 的「N distinct vs 門檻」原字串）、多檔 `same_as` 去重、`kind_conflicts`；`detail=true` 另附 `facts`（`distinct` / `changes` / `constant` / `duplicate_of` / `same_timing_as` / `value_pairs`） | ✅ |
 | `find_changes(file?, t1?, t2?, kind?, prefix?, limit?, include_unchanged?, time_format?)` | 逐欄 `shift()` 比較（`_changed_counts`），回有變化的訊號與次數（忙的在前）＋未變動計數；`t1` / `t2` 省略＝該檔自己的取樣範圍（全檔），每檔回報 `t1` / `t2` / `samples` / `sample_start` / `sample_end`（窗內實際樣本範圍，空窗時省略）；`kind` / `prefix` 過濾，未變動計數一併限定在過濾內 | ✅ |
 | `get_window(file?, column?, columns?, t1, t2, center?, span?, max_points?, mode?, group_by?, every?, agg?, min_duration?, drop_dominant?, tolerance_s?, fleet?, time_format?)` | 七種可指定模式（`segments` / `transitions` / `turns` / `diff` / `summary` / `aggregate` / `snapshot`）與兩個降級形態（`deviations` / `dense`）；窗可用 `t1`/`t2` 或 `center`/`span`；多檔省略 `file` → `files: [{file, …}]`、`fleet=true` → 跨檔聚類 `[{value, t_start, t_end, n_files, files}]` | ✅ |
@@ -87,6 +87,7 @@ flowchart LR
 - 訊號識別一律用 `column`，值取自 `list_series` 的 `numeric_series` / `string_series`。`columns=[...]` 可一次讀多欄（回覆把每欄結果放進 `columns` 清單；單一 `column` 維持扁平回覆）。
 - `list_series` 每檔上限 `MCP_MAX_SERIES_PER_FILE`（400），超過時 `truncated: true` 並附 `series_count`；空欄位（`text_tracked` / `labels`）直接省略。
 - 時間一律 Unix 秒（UTC, float）為預設；`t1` / `t2` 也接受 ISO 8601（naive 字串用 viewer 時區解讀）；`time_format: "iso"` 讓回應的時間變成帶偏移的 ISO 字串（毫秒先四捨五入再格式化）。回應一律附 `tz`。`t ≥ 1e11` 視為 ns。
+- **gap 回報（`list_files` 的 `gap_threshold_s`）**：`gaps: [{t_before, t_after, gap_s}]` 列出 timestamp index 上**嚴格大於**門檻的 gap（門檻等於 `largest_gap_s` 時回 `gap_count: 0`，不需再掃一次）、最寬在前、每檔上限 `MCP_MAX_GAPS`(200)；`gap_count` 永遠是完整數目，超限附 `gaps_truncated`。`t_before` / `t_after` 跟隨 `time_format`，`gap_s` 一律數值秒，且與 `largest_gap_s` 同源同 float（最寬一條必然相等）。實作：`_index_gaps`（純 numpy，index 一次 diff）＋ `CSVPlotViewer.file_gaps`（`file_scan` 快取早退）；`gap_threshold_s` 未給時回應零差異（舊呼叫端無影響）。
 - **兩種窗寫法**：任何吃時間窗的工具都接受 `t1`/`t2`，或 **`center`/`span`**（「某瞬間前後 N 秒」，兩者必須成對、且不得與 `t1`/`t2` 混用；`span` 必須為正數）。解析集中在 `_window_args`，所以 `get_window` / `find_changes` / `find_text` / `zoom_to` / `measure_delta` 行為一致。`get_window` / `zoom_to` / `measure_delta` 的 schema 不再把 `t1`/`t2` 列為 required（少了窗會回明確錯誤：`give 't1' and 't2', or 'center' and 'span'`）。
 - `kinds` 是 viewer 自己的繪圖分類，由 `SeriesState.kind` 單一來源計算並記憶：`enum`（右軸車道，distinct 少）／`analog`（主軸）／`text`（自由文字，只追蹤不畫）。門檻為 `STRING_TEXT_THRESHOLD`(15) 與 `NUMERIC_ENUM_THRESHOLD`(3)。**`list_series` 同時回 `kind_reason`**（與 `kinds` 同鍵、同長度）：每個分類的原字串，如 `"7 distinct strings < STRING_TEXT_THRESHOLD 15"`、`"190611 distinct values >= NUMERIC_ENUM_THRESHOLD 3"`、`"0 distinct values < NUMERIC_ENUM_THRESHOLD 3"`（全空白欄）——「為什麼這欄是 analog」不必再猜，也不用另跑一次計數。實測 125 欄檔的 list_series 檔內條目 17.7 KB（多檔同 schema 時仍只回一份 + `same_as`）。
 - **時間視窗表示法（`find_changes` / `get_window` 共用）**：變化清單 `segments: [[t, value], …]`，值的有效範圍**到下一段為止**（最後一段到 `t2`，`t2` 超過資料末筆時夾限到資料末筆並標 `held_truncated`）。區間雙端閉區間。
@@ -121,8 +122,7 @@ flowchart LR
 
 | # | 項目 | 說明（含證據） |
 |---|---|---|
-| ★N12 | gap 偵測（N7 空窗項的具體化） | `list_files` 給 `largest_gap_s` 但不給位置；案例 D 靠 `alarm_data` 恰好跨 gap、其 held 與 `largest_gap_s` 完全相等才定位到 00:31:40→06:46:22——換一份沒有跨 gap 字串的 log 就無從下手。建議 `list_files` 加選參 `gap_threshold_s` 回傳 `[{t_before, t_after, gap_s}]`（算 `largest_gap_s` 時已掃過 timestamp 欄，增量成本低），或獨立 `find_gaps`（`t1` / `t2`、`min_gap_s`、`limit`） |
-| N7 | 異常總覽工具 | **部分已被覆蓋**：text 欄的相異值清單不必先想 pattern——`find_text` 用 `regex=true, pattern="."` 就會列出去重後的值與次數（實測 `alarm_data` 1 h 窗：14 筆命中 / 2 個相異值）。仍缺的是「**首現時間**」與「不用先給窗/pattern 的清單式入口」（現在得先挑一個窗）；空窗清單見 N12 |
+| N7 | 異常總覽工具 | **部分已被覆蓋**：text 欄的相異值清單不必先想 pattern——`find_text` 用 `regex=true, pattern="."` 就會列出去重後的值與次數（實測 `alarm_data` 1 h 窗：14 筆命中 / 2 個相異值）；空窗清單已落地（`list_files` 的 `gap_threshold_s`，原 N12，2026-10-16）。仍缺的是「**首現時間**」與「不用先給窗/pattern 的清單式入口」（現在得先挑一個窗） |
 
 ### B. 語意對映（需決議）
 

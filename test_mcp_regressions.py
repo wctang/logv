@@ -13,7 +13,8 @@ import unittest.mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pandas as pd
 
-from logplot import (ClientError, McpBridge, McpHttpServer, MCP_MAX_HIGHLIGHT_BANDS,
+from logplot import (CSVPlotViewer, ClientError, McpBridge, McpHttpServer,
+                      MCP_MAX_GAPS, MCP_MAX_HIGHLIGHT_BANDS,
                      MCP_MAX_REQUEST_BYTES, SeriesState, _diff_cells, _fleet_rows,
                      _result_name, _result_rows, _spill_result, _step_direction, _turn_rows,
                      parse_arguments)
@@ -471,6 +472,87 @@ class FileSummaries(unittest.TestCase):
         self.assertEqual(missing["failed"][0]["reason"], "not loaded")
         with self.assertRaises(ValueError):
             McpBridge._tool_load_files(reader, {"paths": []})
+
+
+class _GapReader:
+    """Just enough of McpBridge to run list_files' gap reporting without a viewer.
+
+    One file of one column, sampled at the given Unix seconds; the real scan and gap
+    methods are bound onto the fake viewer so the production code is what runs.
+    """
+
+    _describe_file = McpBridge._describe_file
+    _gap_fields = McpBridge._gap_fields
+    _time_formatter = McpBridge._time_formatter
+
+    def __init__(self, sample_times):
+        gaps_s = [b - a for a, b in zip(sample_times, sample_times[1:])]
+        median = sorted(gaps_s)[len(gaps_s) // 2] if gaps_s else None
+        largest = max(gaps_s) if gaps_s else None
+        index = pd.Index([int(t * 1_000_000_000) for t in sample_times], dtype="int64")
+        self.viewer = types.SimpleNamespace(
+            dataframes={"a.csv": pd.DataFrame({"msg": ["x"] * len(index)}, index=index)},
+            load_info={},
+            x_axis=types.SimpleNamespace(utcOffset=0),
+            file_summary_stats=lambda path: {"sampling_median_s": median,
+                                             "largest_gap_s": largest,
+                                             "constant_count": 0, "constant_columns": []},
+            file_stats_cache={})
+        self.viewer.file_scan = CSVPlotViewer.file_scan.__get__(self.viewer)
+        self.viewer.file_gaps = CSVPlotViewer.file_gaps.__get__(self.viewer)
+
+
+class FileGaps(unittest.TestCase):
+    """list_files' gap_threshold_s reports where the gaps are, not only how wide."""
+
+    SAMPLES = [0, 1, 2, 3, 14, 15, 16, 22, 23, 28, 29, 30]  # gaps of 11, 6 and 5 s
+
+    def test_no_threshold_means_no_gap_fields(self):
+        reader = _GapReader(self.SAMPLES)
+        entry = McpBridge._tool_list_files(reader, {})["files"][0]
+        self.assertNotIn("gaps", entry)
+        self.assertNotIn("gap_count", entry)
+
+    def test_gaps_strictly_wider_than_the_threshold_are_listed_widest_first(self):
+        reader = _GapReader(self.SAMPLES)
+        entry = McpBridge._tool_list_files(reader, {"gap_threshold_s": 5})["files"][0]
+        self.assertEqual(entry["gap_count"], 2)
+        self.assertNotIn("gaps_truncated", entry)
+        self.assertEqual([(g["t_before"], g["t_after"], g["gap_s"]) for g in entry["gaps"]],
+                         [(3.0, 14.0, 11.0), (16.0, 22.0, 6.0)])
+        self.assertEqual(entry["gaps"][0]["gap_s"], entry["largest_gap_s"])  # the same float
+
+    def test_a_threshold_equal_to_the_largest_gap_finds_nothing(self):
+        reader = _GapReader(self.SAMPLES)
+        for threshold in (11, 11.0, 12):
+            entry = McpBridge._tool_list_files(reader, {"gap_threshold_s": threshold})["files"][0]
+            self.assertEqual(entry["gap_count"], 0, threshold)
+            self.assertNotIn("gaps", entry)
+
+    def test_gap_times_follow_time_format_but_the_width_does_not(self):
+        reader = _GapReader(self.SAMPLES)
+        entry = McpBridge._tool_list_files(reader, {"gap_threshold_s": 5,
+                                                    "time_format": "iso"})["files"][0]
+        self.assertEqual(entry["gaps"][0]["t_before"], "1970-01-01T00:00:03.000+00:00")
+        self.assertEqual(entry["gaps"][0]["t_after"], "1970-01-01T00:00:14.000+00:00")
+        self.assertEqual(entry["gaps"][0]["gap_s"], 11.0)     # a duration, untouched
+
+    def test_more_than_the_cap_are_truncated_with_the_full_count(self):
+        samples = [0.0] + [10.0 + 2.0 * i for i in range(1, MCP_MAX_GAPS + 51)]
+        reader = _GapReader(samples)
+        entry = McpBridge._tool_list_files(reader, {"gap_threshold_s": 1})["files"][0]
+        self.assertEqual(entry["gap_count"], MCP_MAX_GAPS + 50)
+        self.assertEqual(len(entry["gaps"]), MCP_MAX_GAPS)
+        self.assertTrue(entry["gaps_truncated"])
+        self.assertEqual(entry["gaps"][0]["gap_s"], 12.0)     # the widest is kept first
+        self.assertEqual(entry["gaps"][0]["gap_s"], entry["largest_gap_s"])
+
+    def test_gap_threshold_must_be_a_positive_number(self):
+        reader = _GapReader(self.SAMPLES)
+        for bad in (0, -1, True, "5", float("nan"), float("inf")):
+            with self.assertRaises(ValueError) as ctx:
+                McpBridge._tool_list_files(reader, {"gap_threshold_s": bad})
+            self.assertIn("gap_threshold_s", str(ctx.exception))
 
 
 class McpRegressions(unittest.TestCase):
