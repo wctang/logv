@@ -474,6 +474,7 @@ MCP_MAX_VALUE_PAIRS = 32       # cap on the value correspondences list_series re
 MCP_MAX_RELATED_SERIES = 8     # cap on the same-timing names list_series reports per column
 MCP_MAX_PATTERN = 200          # longest find_text pattern accepted
 MCP_MAX_TEXT_MATCHES = 50      # default cap on the hits find_text returns
+MCP_MAX_LISTED_VALUES = 50   # default cap on the distinct values list_values returns per column
 MCP_MAX_MATCHED_VALUES = 20    # cap on the distinct matched values find_text reports per series
 MCP_TEXT_SEARCH_TIMEOUT = 5.0  # wall-clock budget for one find_text call, against runaway patterns
 MCP_AGG_KINDS = ("min", "max", "first", "last")
@@ -3353,8 +3354,9 @@ class McpBridge(QObject):
             "Read signal values over a time window. By default the reply is a change list: "
             "[time, value] segments, each value holding until the next segment and the last "
             "until t2, which is exact and complete whenever the signal changes few times. "
-            "mode 'transitions' returns one row per run instead ([time, from, to, held_seconds], "
-            "the duration belonging to the new value). mode 'summary' groups the window's runs "
+            "mode 'transitions' returns one row per run instead "
+            "([time, from, to, held_seconds, t_end], the duration belonging to the new value, "
+            "and the moment the run stops). mode 'summary' groups the window's runs "
             "instead of listing them: group_by 'transition' gives one row per (from, to) pair "
             "with how often it happened and how long it was held (min/median/max), group_by "
             "'value' one row per value with how often and how long it was held. mode "
@@ -3497,6 +3499,45 @@ class McpBridge(QObject):
                 "additionalProperties": False,
             },
             self._tool_find_text,
+        )
+
+        self._add_tool(
+            "list_values",
+            "List the distinct values a signal holds, without a pattern to start from -- "
+            "the overview you get before there is a question. For each file and each "
+            "string-valued signal (or the given columns), every distinct value in the window "
+            "is reported once, in the order it first appeared, with first_seen and how often "
+            "it occurred; a blank reading is a value like any other (reported as null). "
+            "distinct is always the full count; when it exceeds limit the list is cut and "
+            "truncated is set. Nothing here knows what any text means.",
+            {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string",
+                             "description": "One loaded file, by path or unique basename. Omit "
+                                            "to list every loaded file."},
+                    "columns": {"type": "array",
+                                "items": {"type": "string"},
+                                "description": "Restrict the listing to these signals. Omit to "
+                                               "list every string-valued signal."},
+                    "t1": {"type": ["number", "string"],
+                           "description": "Window start: Unix seconds, or an ISO 8601 timestamp "
+                                          "read in the viewer's timezone. Defaults to the start "
+                                          "of each file."},
+                    "t2": {"type": ["number", "string"],
+                           "description": "Window end (inclusive), same formats as t1. Defaults "
+                                          "to the end of each file."},
+                    **MCP_WINDOW_PROPERTIES,
+                    "limit": {"type": "integer",
+                              "description": f"Max distinct values returned per column, default "
+                                             f"{MCP_MAX_LISTED_VALUES}; 'distinct' stays "
+                                             "complete and 'truncated' marks the cut."},
+                    "time_format": {"type": "string",
+                                    "description": "'unix' (default) or 'iso' for first_seen."},
+                },
+                "additionalProperties": False,
+            },
+            self._tool_list_values,
         )
 
         self._add_tool(
@@ -4343,9 +4384,11 @@ class McpBridge(QObject):
 
         if mode == "transitions":
             out["mode"] = "transitions"
+            # t_end is where this run stops, so held_seconds reads as t_end - time without
+            # the caller having to re-derive the interval from the next row.
             out["transitions"] = [
                 [fmt(t), _json_value(seg_values[i - 1]) if i else None, _json_value(v),
-                 round(float(e - t), 6)]
+                 round(float(e - t), 6), fmt(e)]
                 for i, (t, e, v) in enumerate(zip(times, ends, seg_values))
             ]
             return out
@@ -4611,6 +4654,85 @@ class McpBridge(QObject):
         if not_searched:
             out["timed_out"] = True
             out["not_searched"] = not_searched
+        return out
+
+    def _tool_list_values(self, args):
+        """The distinct values a signal holds, in first-appearing order, without a pattern.
+
+        find_text answers "where does this text occur"; this answers "what does this signal
+        hold, and when did each value first appear" -- the overview before there is a
+        question. Each distinct value in the window is counted once (factorize), and the
+        first position of each is found in one numpy pass, so a whole-file call over a
+        million rows costs one column scan.
+        """
+        limit = self._positive_int(args.get("limit", MCP_MAX_LISTED_VALUES), "limit")
+        fmt, _tz = self._time_formatter(args)
+
+        requested = args.get("file")
+        targets = [self._resolve_file(requested)] if requested else list(self.viewer.dataframes)
+        wanted = args.get("columns")
+        if wanted is not None and (not isinstance(wanted, list) or not wanted
+                                   or not all(isinstance(name, str) and name for name in wanted)):
+            raise ValueError("'columns' must be a non-empty list of signal names")
+        # Same window rules as find_text: omitted bounds mean the whole file.
+        t1, t2 = self._window_args(args, optional=True)
+
+        deadline = time.perf_counter() + MCP_TEXT_SEARCH_TIMEOUT
+        files, series, not_listed = [], [], []
+        for path in targets:
+            df = self.viewer.dataframes[path]
+            for name in wanted or ():
+                if name not in df.columns:
+                    raise ValueError(f"unknown column {name!r}; call "
+                                     f"list_series(file='{path}') for the names")
+
+            # Omitted bounds mean the whole file, taken exactly (a float round trip through
+            # Unix seconds would otherwise clip the first or last sample).
+            start = 0 if t1 is None else int(df.index.searchsorted(self._to_ns(t1), side="left"))
+            stop = (len(df) if t2 is None
+                    else int(df.index.searchsorted(self._to_ns(t2), side="right")))
+            columns = (list(wanted) if wanted is not None
+                       else [name for name in df.columns if df[name].dtype.kind in "OUS"])
+            files.append({"file": path,
+                          "t1": fmt(t1 if t1 is not None else float(df.index[0]) / 1e9),
+                          "t2": fmt(t2 if t2 is not None else float(df.index[-1]) / 1e9),
+                          "samples": int(stop - start), "listed_columns": len(columns)})
+
+            index = df.index.to_numpy()[start:stop]
+            for name in columns:
+                if time.perf_counter() > deadline:
+                    not_listed.append(f"{os.path.basename(path)}: {name}")
+                    continue
+                values = df[name].to_numpy()[start:stop]
+                if len(values) == 0:
+                    series.append({"file": path, "column": name, "distinct": 0,
+                                   "values": []})
+                    continue
+                # use_na_sentinel=False: a blank reading is a state of the signal, and the
+                # case this tool exists for is a column that is blank except for a few
+                # values; _json_value reports the blank as null.
+                codes, uniques = pd.factorize(values, use_na_sentinel=False)
+                counts = np.bincount(codes, minlength=len(uniques))
+                first = np.full(len(uniques), len(values), dtype=np.intp)
+                np.minimum.at(first, codes, np.arange(len(values), dtype=np.intp))
+                order = np.argsort(first, kind="stable")
+                truncated = len(order) > limit
+                rows = []
+                for code in order[:limit]:
+                    position = int(first[code])
+                    rows.append({"value": _json_value(uniques[code]),
+                                 "first_seen": fmt(float(index[position]) / 1e9),
+                                 "count": int(counts[code])})
+                entry = {"file": path, "column": name, "distinct": int(len(uniques)),
+                         "values": rows}
+                if truncated:
+                    entry["truncated"] = True
+                series.append(entry)
+
+        out = {"files": files, "series": series}
+        if not_listed:
+            out["timed_out"] = True
+            out["not_listed"] = not_listed
         return out
 
     # --- view and plot control (Phase 3 / M4) ---

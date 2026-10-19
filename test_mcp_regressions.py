@@ -421,6 +421,105 @@ class DiffRows(unittest.TestCase):
         self.assertIn("'segments' or 'turns'", str(ctx.exception))
 
 
+class TransitionsRows(unittest.TestCase):
+    """N16: a transition row carries the moment the run stops."""
+
+    def test_transitions_carry_the_run_end(self):
+        reader = _TextWindowReader(["x", "x", "y", "z"])
+        rows = reader.window(mode="transitions")["transitions"]
+        self.assertEqual(
+            rows,
+            [[0.0, None, "x", 2.0, 2.0],
+             [2.0, "x", "y", 1.0, 3.0],
+             [3.0, "y", "z", 0.0, 3.0]])
+        for time, _from, to, held, t_end in rows:
+            self.assertAlmostEqual(t_end - time, held)
+
+    def test_last_run_stops_at_the_data_not_beyond_the_window(self):
+        reader = _TextWindowReader(["x", "y"])
+        opts = reader._window_options({"mode": "transitions"}, 0.0, 5.0)
+        window = McpBridge._window_one(reader, "f.csv", reader.df, "msg", 0.0, 5.0,
+                                       lambda t: t, opts)
+        self.assertTrue(window["held_truncated"])
+        self.assertEqual(window["transitions"],
+                         [[0.0, None, "x", 1.0, 1.0], [1.0, "x", "y", 0.0, 1.0]])
+
+
+class _ValuesReader:
+    """Just enough of McpBridge to run list_values without a viewer.
+
+    One file of six 1 s samples: 'alarm' is blank for three samples and then acquires
+    two values (the shape this tool exists for), 'msg' alternates, 'level' is numeric.
+    """
+
+    _positive_int = staticmethod(McpBridge._positive_int)
+    _to_ns = staticmethod(McpBridge._to_ns)
+    _window_args = McpBridge._window_args
+    _window_time = McpBridge._window_time
+    _time_formatter = McpBridge._time_formatter
+    _resolve_file = McpBridge._resolve_file
+
+    def __init__(self):
+        index = pd.Index(range(6), dtype="int64") * 1_000_000_000
+        self.df = pd.DataFrame(
+            {"alarm": [float("nan"), float("nan"), float("nan"), "e-stop", "e-stop", "power"],
+             "msg": ["a", "b", "a", "b", "a", "b"],
+             "level": [1, 2, 1, 2, 1, 2]},
+            index=index)
+        self.viewer = types.SimpleNamespace(
+            dataframes={"a.csv": self.df},
+            x_axis=types.SimpleNamespace(utcOffset=0))
+
+    def call(self, **args):
+        return McpBridge._tool_list_values(self, args)
+
+
+class ListValues(unittest.TestCase):
+    def test_defaults_list_string_columns_in_first_appearing_order(self):
+        out = _ValuesReader().call()
+        self.assertEqual(out["files"][0]["samples"], 6)
+        self.assertEqual(out["files"][0]["listed_columns"], 2)
+        by_column = {row["column"]: row for row in out["series"]}
+        self.assertEqual(set(by_column), {"alarm", "msg"})   # 'level' is numeric
+        self.assertEqual(by_column["alarm"]["distinct"], 3)
+        self.assertEqual(by_column["alarm"]["values"],
+                         [{"value": None, "first_seen": 0.0, "count": 3},
+                          {"value": "e-stop", "first_seen": 3.0, "count": 2},
+                          {"value": "power", "first_seen": 5.0, "count": 1}])
+        self.assertEqual(by_column["msg"]["values"],
+                         [{"value": "a", "first_seen": 0.0, "count": 3},
+                          {"value": "b", "first_seen": 1.0, "count": 3}])
+
+    def test_limit_cuts_the_list_but_keeps_the_full_count(self):
+        row = _ValuesReader().call(columns=["alarm"], limit=2)["series"][0]
+        self.assertEqual(row["distinct"], 3)
+        self.assertEqual(len(row["values"]), 2)
+        self.assertTrue(row["truncated"])
+
+    def test_window_restricts_the_listing(self):
+        out = _ValuesReader().call(columns=["msg"], t1=1, t2=2)
+        self.assertEqual(out["files"][0]["samples"], 2)
+        self.assertEqual(out["series"][0]["values"],
+                         [{"value": "b", "first_seen": 1.0, "count": 1},
+                          {"value": "a", "first_seen": 2.0, "count": 1}])
+
+    def test_numeric_column_is_listable_by_name(self):
+        row = _ValuesReader().call(columns=["level"])["series"][0]
+        self.assertEqual(row["distinct"], 2)
+        self.assertEqual(row["values"][0], {"value": 1, "first_seen": 0.0, "count": 3})
+
+    def test_unknown_column_is_an_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            _ValuesReader().call(columns=["nope"])
+        self.assertIn("unknown column", str(ctx.exception))
+        self.assertIn("list_series", str(ctx.exception))
+
+    def test_first_seen_follows_time_format(self):
+        out = _ValuesReader().call(columns=["alarm"], time_format="iso")
+        self.assertEqual(out["series"][0]["values"][1]["first_seen"],
+                         "1970-01-01T00:00:03.000+00:00")
+
+
 class _FilesReader:
     """Just enough of McpBridge to summarise loaded files without a viewer."""
 

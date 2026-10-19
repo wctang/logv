@@ -152,10 +152,13 @@ echo '{"column": "mpc_ctrl_mode", "center": 1767224240, "span": 300}' | "<log_to
   single-file reply; with several, the reply carries a per-file list (`get_window` entries
   are bit-for-bit the single-file reply, and a file missing the column carries an error
   entry instead of failing the call). A unique basename also works.
-- To see what a text column contains without guessing a pattern, search for everything:
-  `call find_text '{"pattern": ".", "regex": true, "columns": ["alarm_data"]}'` answers
-  with the distinct values (and their counts) in the window — measured on a full hour of
-  `alarm_data`: 14 hits, 2 distinct values.
+- To see what a text column holds, without guessing a pattern, list it:
+  `call list_values '{"columns": ["alarm_data"]}'` answers with every distinct value in
+  first-appearing order, each with `first_seen` and its count; a blank reading is a value
+  like any other (reported as `null`). `distinct` is always the full count; when it
+  exceeds `limit` the list is cut and `truncated` is set.
+  `find_text '{"pattern": ".", "regex": true}'` still works as the matching variant when
+  you do have a pattern to test against.
 
 ### Minimal calls and which parameters are required
 
@@ -168,7 +171,7 @@ tool:
 | `find_changes` | nothing — `t1` / `t2` default to the file's own first / last sample (whole file); `kind` (`analog` / `enum` / `text`, as `list_series` reports it) and `prefix` narrow the screen and the unchanged count with it | `call find_changes` |
 | `get_window` | nothing in the schema — the handler wants a window (`t1`/`t2` or `center`/`span`) and `column` or `columns`; `mode: "summary"` also needs `group_by`, `mode: "aggregate"` needs `every` | `call get_window '{"column": "mpc_ctrl_mode", "t1": …, "t2": …}'` |
 | `find_text` | `pattern` (`t1` / `t2` optional) | `call find_text '{"pattern": "Halt"}'` |
-| `list_files`, `get_view_range`, `screenshot_plot` | nothing | `call list_files` |
+| `list_values` | nothing — defaults to every string-valued signal of every loaded file, whole file | `call list_values` |
 | `list_series` | nothing (`file` optional) | `call list_series` |
 | `zoom_to`, `measure_delta` | a window (`t1`/`t2` or `center`/`span`) | `call zoom_to '{"t1": …, "t2": …}'` |
 | `highlight_range` | `ranges` | `call highlight_range '{"ranges": [[t1, t2, "label"]]}'` |
@@ -186,7 +189,7 @@ A window can be given two ways, in every tool that takes one: `t1`/`t2`, or the 
 mixed in one call.
 
 Every tool that reports a time takes `time_format: "iso"` — `get_window`, `find_changes`,
-`find_text`, `search_text`, `zoom_to`, `highlight_range`, `measure_delta`,
+`find_text`, `list_values`, `search_text`, `zoom_to`, `highlight_range`, `measure_delta`,
 `get_view_range`, and the file summaries from `list_files` / `load_files` — and then
 answers with the instance's offset in `tz`; inputs accept ISO 8601 either way. Durations
 (`sampling_median_s`, `largest_gap_s`, `delta_s`, `held_seconds`) stay numbers of seconds.
@@ -300,7 +303,10 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    is what you bisect with. Then again over a narrow window around the suspected moment —
    the second one lists exactly the signals that moved there. Narrow a whole-file screen
    with `"kind": "enum"` or a name `prefix` when the file has hundreds of signals.
-3. `get_window` with `mode: "transitions"` (state machines) or `mode: "summary"` +
+3. `list_values` on a text column you have not seen before: every distinct value in
+   first-appearing order, with `first_seen` and count — the moment a value first appears
+   is usually the event to go look for.
+4. `get_window` with `mode: "transitions"` (state machines) or `mode: "summary"` +
    `group_by` (counts and durations per state/transition), `min_duration` to drop jitter.
    For a signal that ramps — a counter, a position, a temperature — `mode: "turns"` keeps
    only the points where it turned around (`[t, value, seconds since the previous turn]`),
@@ -315,9 +321,9 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
    Across several loaded files, omit `file` (per-file entries) or add `"fleet": true` to
    get one row per (value, start-time cluster) with `n_files` — "all N nodes halted at the
    same instant" comes back as a single row.
-4. `get_window` with `columns: [...]` and `t1 == t2` (snapshot) to read N signals at the
+5. `get_window` with `columns: [...]` and `t1 == t2` (snapshot) to read N signals at the
    instant of interest in one call.
-5. Report the finding with timestamps in the user's timezone (`time_format: "iso"`), and
+6. Report the finding with timestamps in the user's timezone (`time_format: "iso"`), and
    say which calls produced the numbers. When you mark more than one finding, label every
    band and `"append": true` so the earlier ones stay on screen.
 
