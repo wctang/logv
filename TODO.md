@@ -1,6 +1,6 @@
 # TODO — logplot MCP server（外部 agent 控制介面）
 
-狀態（2026-10-19 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**；N12（gap 偵測）已落地——`list_files` 加 `gap_threshold_s`；N7 殘差（首現時間＋免 pattern 清單入口）已落地——新工具 `list_values`；N16 已落地——`transitions` 行帶 `t_end`。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。
+狀態（2026-10-20 整理）：**Phase 1–2.5、M1–M5 全部完成並上線**；N12（gap 偵測）已落地——`list_files` 加 `gap_threshold_s`；N7 殘差（首現時間＋免 pattern 清單入口）已落地——新工具 `list_values`；N16 已落地——`transitions` 行帶 `t_end`。agent 端接入＝workspace skill `.agents/skills/logplot/SKILL.md` + `logplot.py` 內建 client（`status` / `tools` / `call` / `batch` / `start`）。**V1（端到端 smoke）已落地**——`test_mcp_e2e.py` + `testdata/make_mini.py`（13 項，需桌面 session、`LOGPLOT_E2E=1`）。**待辦已收斂**：V2 可直接做（★），N15 可選，D1 已完成，R2 凍結；`test_mcp_regressions.py` 41 項全綠。
 
 - 本檔只保留**決策、硬限制、介面契約、待辦、風險**。完成紀錄（Phase 1/2、Phase 2.5 的 W1–W11、M1–M5 里程碑、方案 1 落地與驗證）已移除，細節查 git 歷史（2026-10-16 之前的版本）。
 - 待辦編號沿用已併入本檔的 `suggest.md` 的 `N#` / `R#`（該檔已刪除，編號仍是雙方共同語彙）。★ ＝ 建議先做。
@@ -58,7 +58,16 @@ flowchart LR
 "<log_tools>\runtime\python.exe" test_mcp_regressions.py
 ```
 
-覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`）、`list_files` / `load_files` 的 `time_format`（時間轉 ISO、持續時間不受影響、失敗原因）、`list_files` 的 `gap_threshold_s`（嚴格門檻、最寬在前、`gap_count` / 上限截斷、時間跟 `time_format` 而寬度不跟、參數驗證）、`transitions` 行的 `t_end`（`t_end − t == held_seconds`、窗超出資料時夾限在末筆並標 `held_truncated`）、`list_values`（預設列全部文字欄、首現序、空白當值、`limit` 截斷但 `distinct` 完整、窗限制、數值欄可指名、`time_format`），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。**端到端**（真 GUI + 真 `.zst` + 真 HTTP）目前沒有自動化套件，見「風險」；GUI 標示的實際外觀是以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
+覆蓋 fleet 聚類與去抖、`find_changes` 的視窗預設／`kind`／`prefix` 過濾／`sample_start` 與 `sample_end`、`turns` 的折點規則（斜坡／平台／空白／不可比較值）、`diff` 的文字增刪（含 `null` 與 `""` 的分別、累積式成長的實際形狀、數值欄回錯）、兩種窗寫法（`t1`/`t2` 與 `center`/`span` 的解析與誤用）、`kind_reason` 的門檻字串、`call` 的 `-` 讀 stdin 與壞 JSON 提示、HTTP 請求邊界、client 落檔（`_result_name` / `_result_rows` / `_spill_result`）、`list_files` / `load_files` 的 `time_format`（時間轉 ISO、持續時間不受影響、失敗原因）、`list_files` 的 `gap_threshold_s`（嚴格門檻、最寬在前、`gap_count` / 上限截斷、時間跟 `time_format` 而寬度不跟、參數驗證）、`transitions` 行的 `t_end`（`t_end − t == held_seconds`、窗超出資料時夾限在末筆並標 `held_truncated`）、`list_values`（預設列全部文字欄、首現序、空白當值、`limit` 截斷但 `distinct` 完整、窗限制、數值欄可指名、`time_format`），以及 GUI 工具的參數與時間格式（`zoom_to` / `get_view_range` / `measure_delta` 的 `time_format`、`highlight_range` 的標籤／顏色／`append` 解析）。目前 41 項全綠（約 0.6 s）。
+
+`test_mcp_e2e.py`（`unittest`，**真 GUI + 真 `.zst` + 真 HTTP**，13 項，約 0.8 s）——需桌面 session，且以環境變數開關；沒有 `LOGPLOT_E2E=1` 時整組 skip：
+
+```bat
+set LOGPLOT_E2E=1
+"<log_tools>\runtime\python.exe" test_mcp_e2e.py
+```
+
+它在同一個 process 建 `QApplication` + `CSVPlotViewer`，`start_mcp_server(0)` 開真 HTTP、**不 `show()`**，`MCP_DISCOVERY_PATH` 指到 `TemporaryDirectory`。fixture 由 `testdata/make_mini.py` **即時產生**（40 筆、0.5 s、一段 12.5 s gap；analog／enum／text 各一欄），所以不進 repo；`LOGPLOT_E2E_LOG=<real .csv.zst>` 可改載真實大檔（此時只跑結構性斷言）。覆蓋 initialize／ping、`tools/list` 的 17 項、`GET /mcp` 405、`load_files` → `list_files(gap_threshold_s)` → `list_series` → `find_changes` → `list_values` → `get_window`（transitions / snapshot）、未知工具與未知欄位的 isError。**平台限制**：runtime 的 Qt 在 `QT_QPA_PLATFORM=offscreen` / `minimal` 會 fail-fast（0xC0000409，無 traceback、無輸出），所以這支不能進無桌面 CI。GUI 標示的實際外觀仍以真 GUI 截圖做像素分析驗證（見本輪 N8/N10/N11）。
 
 ## 工具清單（17 項，全部上線）
 
@@ -120,18 +129,35 @@ flowchart LR
 
 ## 待辦
 
+順序（★ 先做）：**V2 → N15（若使用者實際在用 SignalList）→ R2（凍結）**（D1 已完成）。
+
+### A. 驗證缺口（不需決議）
+
+**★ V2 — `find_text` / `list_values` 的 5 s 預算分支**
+
+- 不改 production：patch `logplot.time.perf_counter` 成可控假時鐘，讓 deadline 在欄位層（第 2 次檢查）或 1024 個 distinct 之後（第 3 次）被跨過。
+- 驗 `find_text` 的 `timed_out` / `not_searched`（且被切的欄位**沒有部分計數**）、`list_values` 的 `timed_out` / `not_listed`，以及兩者的 `files` 條目仍完整。
+- 完成條件：2–3 個 regression 覆蓋目前唯一沒被走到的錯誤分支。
+
 ### B. 語意對映（需決議）
 
 | # | 項目 | 說明 |
 |---|---|---|
-| N15 | `load_signal_list` tool（可選） | SKILL.md 原本寫「意義來自 loaded SignalList」但 17 個 tool 無載入入口——**文件已在 2026-10-16 改成「沒有工具會載入 SignalList，自己讀或問使用者是哪個檔」**，所以「文件承諾了、能力不存在」這條已經不成立。剩下的純功能選項：加 `load_signal_list(path)`（或 `list_series` 加 `signal_list` 參數）把 enum 值對映 label，讓呼叫端少做一次人工 join（低基數 **text** 欄的 distinct values 已由 `list_values` 回，見輸出契約）。要做才做，不做也沒有文件不一致 |
+| N15 | `load_signal_list` tool（可選） | SKILL.md 原本寫「意義來自 loaded SignalList」但 17 個 tool 無載入入口——**文件已在 2026-10-16 改成「沒有工具會載入 SignalList，自己讀或問使用者是哪個檔」**，所以「文件承諾了、能力不存在」這條已經不成立。若要做，形狀是 `load_signal_list(paths, file?)`：重用 `load_signallist_files` 的既有解析（第一欄 key、第二欄 label，不引入新文法），套用到指定／全部已載入檔的 `display_name`，回每檔 `applied` / `unmatched`（附前 N 個未對到的 key）；`list_series.labels` 就是 join 結果。成本：一個 tool + 1–2 個 regression + SKILL.md 一句。**使用者若沒在用 SignalList，就不做**（低基數 **text** 欄的 distinct values 已由 `list_values` 回） |
 | R1 | 語意相關的既有決議 | enum `labels` 碼表不內建（以 `values` + 使用者 / SignalList 補語意）；`alarm_data` 不解析內容文法（**已以 `mode="diff"` 落地**：只做文字增刪、不切 token、不解讀 `i:`/`o:`/`s:`/`m:`）；`kind` 單檔門檻誤標只報不統一；「呼叫端覆寫 `kind`」不採納 |
 
-### D. 架構（需決議）
+### C. 文件小改（不需決議）
 
-- **R2a 抽出 Qt-free `LogQueryEngine`**（無論是否做 CLI 皆為純收益）：把 `_tool_*` 抽離 Qt，讓契約測試變成純 pandas。只有 `load_files`（`viewer.load_csv_files`）與時區讀取（`viewer.x_axis.utcOffset`）真的綁 GUI；`viewer.series` 需確認只讀資料欄位。
+**D1 — SKILL.md 補 `gap_threshold_s`** ✅（2026-10-21）
+
+- N12 已上線，SKILL.md 的典型流程 step 1 已補：`call list_files '{"gap_threshold_s": 5}'` → 逐檔 `gaps: [{t_before, t_after, gap_s}]`（嚴格大於、最寬在前、`gap_count` 永遠完整），適合先定位「機器沉默了多久」再進 `get_window`。
+- 文件一行；不需測試。
+
+### D. 架構（凍結，需產品決議）
+
+- **R2a 抽出 Qt-free `LogQueryEngine`**：把 `_tool_*` 抽離 Qt，讓契約測試變成純 pandas。只有 `load_files`（`viewer.load_csv_files`）與時區讀取（`viewer.x_axis.utcOffset`）真的綁 GUI；`viewer.series` 需確認只讀資料欄位。
 - **R2b 若做 batch CLI，四條硬約束**：① 必須單 process 多查詢（stdin JSONL / `--script`），否則比 MCP 慢 40 倍以上；② 必須 lazy import Qt（否則每次多付約 1.9 s）；③ 必須與 MCP 共用同一份 `_tool_*` 與輸出契約；④ `sys.stdout.reconfigure(encoding="utf-8")`（cmd.exe 預設 cp950）。
-- 用途定位：跨 20 份 `.zst` 掃同一套判準（約 15 s，可排程）、無人值守、可中斷長查詢。是否翻盤取決於是否承認「無人在場、跨檔批次分析」為第二目標。
+- **凍結理由**：query 層的契約測試已用 partial bridge 在純 pandas 上跑（41 項），V1 已補上 GUI／HTTP 的 wiring（13 項 e2e）；抽 engine 的邊際收益主要是 R2b 的 CLI。**不要單獨啟動 R2a**；要動就是 R2a → R2b，且先承認「無人在場、跨檔批次分析」是第二目標（跨 20 份 `.zst` 掃同一套判準、可排程、可中斷長查詢）。
 
 ## 風險／已知限制
 
@@ -144,7 +170,7 @@ flowchart LR
 - **強制終止留探索檔**：非正常關閉會留下探索檔（只在 `closeEvent` 刪除）；客戶端以 `discovery_stale: true` 辨識，`start` 會覆蓋。探索檔與 launch log 的路徑由 client 的 `discovery_file` / `launch_log` 欄位為準（`tempfile.gettempdir()` 找不到可用 temp dir 時會回退到行程的 cwd，實測可能落在 `<log_tools>`）。
 - **格式假設**：任何以「看過的 log 內容」為依據的解析（欄名語意、值文法、單位、碼表）都會在下一批 log 失效；伺服器不得內建語意。時間戳解析鏈亦同——已測的檔全命中同一 format 分支屬清單巧合，解析歧義只以 `timestamp_ambiguous` 回報。
 - **Unix 秒是 float**：2026 年解析度約 240 ns，把 `list_files` 回的 `end` 原樣丟回去當 `t1 == t2` 可能落在樣本旁邊（回 `samples: 0`），已用 `window_too_small` 明示。
-- **`find_text` 的 ReDoS 殘餘風險**：`re` 無可中斷的比對，**單一值的災難性回溯仍會卡到 client 逾時**；現有防護為 pattern 長度上限、巢狀量詞啟發式、5 s 牆鐘預算（在「多個值」層級檢查）、逐值 try/except。要根治需換有時限的 regex 引擎＝加依賴，與零新依賴衝突。**5 s 預算路徑本身未被測試涵蓋**（要觸發它得先有能繞過啟發式又會卡住的 pattern）。`search_text` 的 `q` 走 `str.contains`，沒有這四道防護（比對範圍僅已勾選的文字系列，規模小得多，但呼叫端仍應避免病態 pattern）。
-- **端到端契約測試缺口**：原 286 項的 `mcp_test.py`（真 GUI + 真 `.zst` + 真 HTTP，基線是案例 C 九檔 `log-20260928_mpc_ctrl_101…109.csv.zst`，206 欄同 schema）已移除——那批 fixture 不在 repo 內，`C:\Users\viking\test-log` 也已不存在，套件無法重現；它的 ground-truth 產生器（`_tmp/measure_fleet.py`、`_tmp/fleet_ground_truth.json`）與執行時產生的 `_tmp` fixture 一併刪除。留下的自動化覆蓋只有 `test_mcp_regressions.py`（單元層，見「測試」）。要恢復端到端覆蓋，得先決定 fixture 放哪：repo 內的小樣本 log，或一支可重現的產生腳本。
+- **`find_text` 的 ReDoS 殘餘風險**：`re` 無可中斷的比對，**單一值的災難性回溯仍會卡到 client 逾時**；現有防護為 pattern 長度上限、巢狀量詞啟發式、5 s 牆鐘預算（在「多個值」層級檢查）、逐值 try/except。要根治需換有時限的 regex 引擎＝加依賴，與零新依賴衝突。**5 s 預算路徑本身未被測試涵蓋**（要觸發它得先有能繞過啟發式又會卡住的 pattern；待辦 V2 用假時鐘補上）。`search_text` 的 `q` 走 `str.contains`，沒有這四道防護（比對範圍僅已勾選的文字系列，規模小得多，但呼叫端仍應避免病態 pattern）。
+- **端到端契約覆蓋**：原 286 項的 `mcp_test.py`（真 GUI + 真 `.zst` + 真 HTTP，基線是案例 C 九檔 `log-20260928_mpc_ctrl_101…109.csv.zst`，206 欄同 schema）已移除——那批 fixture 不在 repo 內，`C:\Users\viking\test-log` 也已不存在，套件無法重現；它的 ground-truth 產生器（`_tmp/measure_fleet.py`、`_tmp/fleet_ground_truth.json`）與執行時產生的 `_tmp` fixture 一併刪除。現在的自動化是 `test_mcp_regressions.py`（41 項單元）＋ `test_mcp_e2e.py`（13 項 e2e smoke，真 GUI／HTTP／`.zst`，開關見「測試」）。e2e 的 fixture 由 `testdata/make_mini.py` 即時產生（不進 repo），只覆蓋 protocol 與查詢主幹，不是舊 286 項的完整契約回歸；`QT_QPA_PLATFORM=windows` 是硬限制（`offscreen` / `minimal` 會 fail-fast 0xC0000409），所以它不能進無桌面 CI。
 - **pyqtgraph 0.13.7 的 `TextItem` 兩個坑**（畫標示時踩到）：`fill=` 的填色多邊形會被畫在字形之上（標籤變成暗塊），而 `anchor=(0, 1)` 會把文字擺到 anchor 點**上方**（釘在視窗頂端時被裁掉）。現在的寫法是 `anchor=(0, 0)`、不給 `fill`、顏色用 `QColor(...).lighter(140)` 以確保在黑色背景上可讀；`LinearRegionItem` 沒有 `setOpts` / `setPen`，只能用 `setBrush` + `setMovable`。
 - **skill 只在 session 邊界被重讀**：新 session 或 `/clear` 之後才會進系統提示的技能清單。
