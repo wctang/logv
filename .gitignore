@@ -18,3 +18,4 @@ runtime/
 *.csv
 *.zst
 schema*.txt
+logplot-e2e-*/
