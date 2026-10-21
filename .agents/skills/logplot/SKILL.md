@@ -292,7 +292,11 @@ row per cluster (`tolerance_s` tightens/loosens the start-time grouping, default
 ## Typical flow (state-machine forensics)
 
 1. `list_files` — confirm files, row counts, time range, `sampling_median_s`,
-   `constant_columns` (signals that never moved carry no information). Then
+   `constant_columns` (signals that never moved carry no information). To find where the
+   machine went silent first, add `call list_files '{"gap_threshold_s": 5}'`: each file
+   then carries `gaps: [{t_before, t_after, gap_s}]` for gaps strictly wider than the
+   threshold, widest first, with `gap_count` always the full count — jump from a silence
+   straight into `get_window` around it. Then
    `list_series`: with several files of one schema it lists the schema once with the rest
    named `same_as`, and names each enum's distinct values under `values`; a
    `kind_conflicts` block reports any name drawn differently in different files, and
