@@ -19,6 +19,7 @@ import base64
 import hashlib
 import time
 import re
+import struct
 import tempfile
 import threading
 import urllib.request
@@ -1022,6 +1023,121 @@ def _index_gaps(index, threshold_s):
 _FILE_SUMMARY_KEYS = ("sampling_median_s", "largest_gap_s", "constant_count", "constant_columns")
 
 
+# ---------------------------------------------------------------------------
+# BGT .motion files (format per libapc/bgt_motionfile.h in the ride source tree)
+#
+#   header, 512 bytes, all little-endian:
+#     char magic[10]         "@Brogent00"
+#     u8   sha1[20]          SHA-1 of every byte from offset 30 to the end
+#     u16  file_ver          (2)
+#     u16  type              (2)
+#     char motion_name[32]   NUL-terminated
+#     u16  motion_ver
+#     u16  motion_num        frame count
+#     u16  mps               frames per second * 100 (6000 = 60.00 fps)
+#     char video_name[256]   NUL-terminated
+#     char project_id[32]    NUL-terminated
+#     u16  effect[4]         0:no-use 6:water 7:scent 8:wind 9:fog 10:snow 11:leg_tickle
+#     char updateDate[16]    NUL-terminated; the day the file was saved, not playback time
+#     char guid[36]          NUL-terminated
+#     u8   reserved[92]      must be zero
+#   frames, motion_num * 16 bytes:
+#     u16  axis[6]           stroke counts, 0..4095 (MOTION_FILE_STROKE_RESOLUTION);
+#                            on the mpc playback side 0=roll 1=pitch 2=turntable
+#     u8   sfx[4]            effect channel bytes
+#
+# The file carries no absolute time, so the time axis is frame i / fps seconds
+# anchored at the Unix epoch; fps, duration and the header fields travel in the
+# load info under "motion".
+# ---------------------------------------------------------------------------
+BGT_MOTION_MAGIC = b"@Brogent00"
+BGT_MOTION_HEADER_SIZE = 512
+BGT_MOTION_FRAME_SIZE = 16
+BGT_MOTION_AXIS_COUNT = 6
+BGT_MOTION_SFX_COUNT = BGT_MOTION_FRAME_SIZE - 2 * BGT_MOTION_AXIS_COUNT
+BGT_MOTION_AXIS_NAMES = tuple(f"axis{j}" for j in range(BGT_MOTION_AXIS_COUNT))
+
+
+def _cstr(buf):
+    return buf.split(b"\0", 1)[0].decode("latin-1")
+
+
+def _read_bgt_motion_file(path):
+    """Parse one .motion file into a timestamp-indexed frame plus an info dict.
+
+    Raises ValueError on a format error (bad magic, size that disagrees with the
+    header, no frames, mps = 0). A SHA-1 mismatch is not fatal: the file still
+    loads and the info says sha1_ok=False.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+
+    if len(data) < BGT_MOTION_HEADER_SIZE or data[:10] != BGT_MOTION_MAGIC:
+        raise ValueError("not a BGT .motion file (bad magic)")
+
+    file_ver, ftype = struct.unpack_from("<HH", data, 30)
+    motion_name = _cstr(data[34:66])
+    motion_ver, motion_num, mps = struct.unpack_from("<HHH", data, 66)
+    video_name = _cstr(data[72:328])
+    project_id = _cstr(data[328:360])
+    effect = struct.unpack_from("<4H", data, 360)
+    update_date = _cstr(data[368:384])
+    guid = _cstr(data[384:420])
+
+    expected = 30 + BGT_MOTION_HEADER_SIZE - 30 + motion_num * BGT_MOTION_FRAME_SIZE
+    if len(data) != expected:
+        raise ValueError(f"size mismatch: file has {len(data)} bytes, "
+                         f"header (motion_num={motion_num}) expects {expected}")
+    if motion_num == 0:
+        raise ValueError("motion file has no frames")
+    if mps == 0:
+        raise ValueError("motion file has mps = 0")
+
+    sha1_ok = hashlib.sha1(data[30:]).digest() == data[10:30]
+
+    # One reshape keeps the 16-byte frame stride intact; frombuffer alone would read
+    # straight through the frames.
+    block = np.frombuffer(data, dtype=np.uint8,
+                          count=motion_num * BGT_MOTION_FRAME_SIZE,
+                          offset=BGT_MOTION_HEADER_SIZE).reshape(motion_num, BGT_MOTION_FRAME_SIZE)
+    axis = block[:, :2 * BGT_MOTION_AXIS_COUNT].copy().view("<u2").reshape(motion_num, BGT_MOTION_AXIS_COUNT)
+    sfx = block[:, 2 * BGT_MOTION_AXIS_COUNT:].copy()
+
+    fps = mps / 100.0
+    index_ns = np.rint(np.arange(motion_num, dtype=np.float64) * (1e9 / fps)).astype(np.int64)
+
+    values = np.empty((motion_num, BGT_MOTION_AXIS_COUNT + BGT_MOTION_SFX_COUNT), dtype=np.float64)
+    values[:, :BGT_MOTION_AXIS_COUNT] = axis
+    values[:, BGT_MOTION_AXIS_COUNT:] = sfx
+    columns = list(BGT_MOTION_AXIS_NAMES) + [f"sfx{j}" for j in range(BGT_MOTION_SFX_COUNT)]
+    df = pd.DataFrame(values, columns=columns, index=pd.Index(index_ns, name="timestamp"))
+
+    info = {
+        "timestamp_column": "frame_index",
+        "timestamp_parse": f"motion:fps={fps:g}",
+        "monotonic": True,
+        "duplicate_timestamps": 0,
+        "motion": {
+            "file_ver": file_ver,
+            "type": ftype,
+            "motion_name": motion_name,
+            "motion_ver": motion_ver,
+            "motion_num": motion_num,
+            "mps": mps,
+            "fps": fps,
+            "duration_s": round(motion_num / fps, 3),
+            "video_name": video_name,
+            "project_id": project_id,
+            "effect": list(effect),
+            "update_date": update_date,
+            "guid": guid,
+            "sha1_ok": sha1_ok,
+            "time_base": "unix epoch; t = frame / fps (the file carries no absolute time)",
+        },
+    }
+    return df, info
+
+
 class CSVPlotViewer(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1466,7 +1582,7 @@ class CSVPlotViewer(QMainWindow):
 
 
     def select_csv_files(self):
-        file_paths, _ = QFileDialog.getOpenFileNames(self, "Open CSV Files", "", "CSV Files (*.csv *.csv.zst *.csv.zstd)")
+        file_paths, _ = QFileDialog.getOpenFileNames(self, "Open Log Files", "", "Log Files (*.csv *.csv.zst *.csv.zstd *.motion)")
         if file_paths:
             self.load_csv_files(file_paths)
 
@@ -1586,7 +1702,9 @@ class CSVPlotViewer(QMainWindow):
             self.plot_widget.setXRange(global_xmin / 1e9, global_xmax / 1e9, padding=0.05)
 
     def _read_log_file(self, path):
-        """Read one CSV / CSV.ZST into a timestamp-indexed frame, and say how it was read."""
+        """Read one CSV / CSV.ZST / .motion into a timestamp-indexed frame, and say how it was read."""
+        if path.lower().endswith('.motion'):
+            return _read_bgt_motion_file(path)
         comp = 'zstd' if path.lower().endswith(('.zst', '.zstd')) else 'infer'
         try:
             df = pd.read_csv(path, engine="pyarrow", compression=comp)
@@ -3228,16 +3346,18 @@ class McpBridge(QObject):
     def _register_tools(self):
         self._add_tool(
             "load_files",
-            "Load CSV or CSV.ZST log files into the viewer. Returns row count and time "
-            "range for each file (Unix seconds unless time_format is 'iso'). Files already "
-            "loaded are left untouched.",
+            "Load CSV, CSV.ZST or BGT .motion files into the viewer. Returns row count and "
+            "time range for each file (Unix seconds unless time_format is 'iso'); a .motion "
+            "file also reports its header (name, fps, duration, sha1_ok) under 'motion', and "
+            "its time axis is relative (frame / fps from the Unix epoch) because the file "
+            "carries no absolute time. Files already loaded are left untouched.",
             {
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Absolute paths of CSV / CSV.ZST files to load.",
+                        "description": "Absolute paths of CSV / CSV.ZST / .motion files to load.",
                     },
                     "time_format": {"type": "string",
                                     "description": "'unix' (default) or 'iso' for the returned "
@@ -5140,7 +5260,7 @@ def main():
     window.show()
 
     parser = ArgumentParser(description=__doc__.strip())
-    parser.add_argument('files', nargs='*', action="store", help='CSV file')
+    parser.add_argument('files', nargs='*', action="store", help='log file (CSV / CSV.ZST / .motion)')
     parser.add_argument('--mcp-port', type=int, default=MCP_DEFAULT_PORT,
                         help=f'Port for the localhost MCP server, 0 disables it (default: {MCP_DEFAULT_PORT})')
     parser.add_argument('--mcp-token', default=os.environ.get('LOGPLOT_MCP_TOKEN'),
