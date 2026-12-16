@@ -25,7 +25,7 @@ import io
 import pandas as pd
 import zstandard as zstd
 
-VERSION = "20260827"
+VERSION = "20261215"
 
 class SchemaErrorException(Exception):
     pass
@@ -124,6 +124,134 @@ class ZstdCsvWriter:
 
 def get_writer(pathpre, fname):
     return ZstdCsvWriter(f'{pathpre}_{fname}.csv.zst') if pathpre else test_writer(f'_{fname}.csv')
+
+
+def is_csv_zst_file(filepath):
+    """判斷是否為「已轉換過的 CSV」再經 zstd 壓縮的檔案（*.csv.zst / *.csv.zstd）"""
+    pathpre, ext = os.path.splitext(filepath)
+    return ext.lower() in (".zst", ".zstd") and pathpre.lower().endswith(".csv")
+
+
+def csv_zst_first_line(filepath):
+    """讀取 csv.zst 解壓後的第一行（用於判斷是否為 CSV 表頭）"""
+    try:
+        with open(filepath, "rb") as f:
+            with zstd.ZstdDecompressor().stream_reader(f) as reader:
+                return io.TextIOWrapper(reader, encoding='utf-8', errors='replace').readline()
+    except Exception:
+        return ""
+
+
+@lru_cache(maxsize=1000000)
+def _csv_epoch_cached(sec_str):
+    """'2026-06-01 02:25:45' -> epoch seconds (UTC)，供相鄰列時間間隔計算"""
+    return datetime(int(sec_str[0:4]), int(sec_str[5:7]), int(sec_str[8:10]),
+                    int(sec_str[11:13]), int(sec_str[14:16]), int(sec_str[17:19]),
+                    tzinfo=timezone.utc).timestamp()
+
+
+def csv_row_epoch(line):
+    """解析 CSV 列首欄時間戳 'YYYY-MM-DD HH:MM:SS.ffffff'，失敗回傳 None"""
+    if len(line) < 19 or line[4] != '-' or line[7] != '-' or line[10] != ' ':
+        return None
+    try:
+        epoch = _csv_epoch_cached(line[:19])
+    except (ValueError, IndexError):
+        return None
+    if len(line) > 19 and line[19] == '.':
+        try:
+            epoch += int(line[20:26].ljust(6, '0')) * 1e-6
+        except ValueError:
+            pass
+    return epoch
+
+
+def split_csv_zst_by_gap(filepath, gap_sec=3600, progress_cb=None, interrupt_cb=None):
+    """切割模式：讀取 *.csv.zst，相鄰列時間間隔超過 gap_sec 秒時分切新檔案。
+
+    - 每個輸出檔都帶原始表頭，命名為 <stem>_<起始時間>.csv.zst（UTC，%Y%m%d-%H%M）
+    - progress_cb(msg) / interrupt_cb() -> bool 皆為可选
+    - 回傳輸出檔案路徑列表
+    """
+    pathpre, _ = os.path.splitext(filepath)          # '.../name.csv'
+    outdir = os.path.dirname(pathpre) or '.'
+    stem = os.path.basename(os.path.splitext(pathpre)[0])  # 'name'
+
+    outputs = []
+    writer = None
+    tmp_path = None
+    part_idx = 0
+    header = None
+    prev_epoch = None
+    start_epoch = None
+    rows = 0
+    tick_t = time.time()
+
+    def close_chunk():
+        nonlocal writer, tmp_path
+        if writer is not None:
+            writer.close()
+            s = datetime.fromtimestamp(start_epoch, timezone.utc).strftime("%Y%m%d-%H%M")
+            final = os.path.join(outdir, f"{stem}_{s}.csv.zst")
+            os.replace(tmp_path, final)
+            outputs.append(final)
+            if progress_cb:
+                progress_cb(f"Chunk done: {os.path.basename(final)} ({rows} rows)")
+        writer = None
+        tmp_path = None
+
+    def open_chunk(epoch):
+        nonlocal writer, tmp_path, part_idx, start_epoch
+        start_epoch = epoch
+        tmp_path = os.path.join(outdir, f"{stem}_split_part{part_idx:03d}.tmp.csv.zst")
+        writer = ZstdCsvWriter(tmp_path)
+        if header:
+            writer.write(header)
+        part_idx += 1
+
+    with open(filepath, "rb") as f:
+        with zstd.ZstdDecompressor().stream_reader(f) as reader:
+            text_stream = io.TextIOWrapper(reader, encoding='utf-8', errors='replace')
+            for line in text_stream:
+                if interrupt_cb is not None and interrupt_cb():
+                    break
+
+                if header is None:
+                    header = line
+                    continue
+
+                rows += 1
+                epoch = csv_row_epoch(line)
+
+                if epoch is not None:
+                    if writer is None:
+                        open_chunk(epoch)
+                    elif (gap := epoch - prev_epoch) > gap_sec:
+                        close_chunk()
+                        open_chunk(epoch)
+                    prev_epoch = epoch if prev_epoch is None or epoch >= prev_epoch else prev_epoch
+
+                if writer is not None:
+                    writer.write(line)
+
+                if progress_cb and ((now_t := time.time()) - tick_t) > 0.2:
+                    progress_cb(f"Splitting: {rows} rows, {len(outputs)} chunks done")
+                    tick_t = now_t
+
+    close_chunk()
+    return outputs
+
+
+def parse_gap_seconds(text):
+    """解析間隔字串：'1h'、'30m'、'45s'、'1h30m'、'3600'（純數字視為秒）"""
+    total = 0.0
+    found = False
+    for num, unit in re.findall(r'(\d+(?:\.\d+)?)\s*([hms]?)', str(text).strip().lower()):
+        found = True
+        total += float(num) * {'h': 3600, 'm': 60, 's': 1, '': 1}[unit]
+    if not found:
+        raise ValueError(f"Cannot parse gap interval: {text}")
+    return total
 
 
 
@@ -2634,7 +2762,7 @@ def logcsv_test():
 
 
 
-def show_window(files: list):
+def show_window(files: list, gap_sec: float = 3600):
     import sys
     import urllib.request
     from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QPushButton,
@@ -2672,6 +2800,28 @@ def show_window(files: list):
             tick_t = start_t
 
             index = 0
+
+            # 切割模式：*.csv.zst（已轉換過的 CSV 再壓縮）且表頭為 timestamp 欄位時，
+            # 以長間隔中斷（預設 > gap_sec 秒，預設值 1 小時）分切檔案
+            if ext.lower() in (".zst", ".zstd") and pathpre.lower().endswith(".csv"):
+                if "timestamp" in csv_zst_first_line(filepath):
+                    def _split_progress(msg):
+                        if self._interrupt:
+                            return
+                        if ((now_t := time.time()) - tick_t) > 0.1:
+                            self.progress.emit(msg)
+
+                    outputs = split_csv_zst_by_gap(
+                        filepath, gap_sec=gap_sec,
+                        progress_cb=_split_progress,
+                        interrupt_cb=lambda: self._interrupt)
+
+                    if self._interrupt:
+                        self.finished.emit(f"已中斷，完成 {len(outputs)} 個分割檔。")
+                    else:
+                        self.finished.emit(
+                            f"檔案 '{file_path}' 切割完成，共 {len(outputs)} 個檔案！  {time.time() - start_t:.1f}s")
+                    return
 
             if ext == ".db":
                 log_item_generator = log_item_from_db
@@ -3128,6 +3278,8 @@ def show_window(files: list):
 def main():
     parser = ArgumentParser(description=__doc__.strip())
     parser.add_argument('-t', '--test', action="store_true", help='Test')
+    parser.add_argument('--gap', default='1h', help='csv.zst 切割模式的時間間隔閾值 (e.g. 1h, 30m, 3600)')
+    parser.add_argument('-n', '--headless', action='store_true', help='不開啟 GUI，直接在主控台處理（csv.zst 切割模式）')
     parser.add_argument('files', nargs="*", action="store", help='Log file')
     args = parser.parse_args()
 
@@ -3135,7 +3287,27 @@ def main():
         logcsv_test()
         return
 
-    show_window(args.files)
+    gap_sec = parse_gap_seconds(args.gap)
+
+    if args.headless:
+        if not args.files:
+            parser.error('--headless 需要指定檔案')
+        for fp in args.files:
+            fp = os.path.abspath(fp)
+            if not is_csv_zst_file(fp):
+                print(f"[skip] {fp}: 不是 .csv.zst 檔案")
+                continue
+            t0 = time.time()
+            outputs = split_csv_zst_by_gap(
+                fp, gap_sec=gap_sec,
+                progress_cb=lambda m: print(f"\r{m}", end='', flush=True))
+            print()
+            for o in outputs:
+                print(o)
+            print(f"Done: {len(outputs)} files, {time.time() - t0:.1f}s")
+        return
+
+    show_window(args.files, gap_sec)
 
 
 if __name__ == '__main__':
