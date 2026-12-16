@@ -450,7 +450,7 @@ from PySide6.QtCore import Qt, QObject, Signal, QBuffer, QIODevice
 import pyqtgraph as pg
 from pyqtgraph import PlotWidget, DateAxisItem, PlotDataItem
 
-VERSION = "20261016"
+VERSION = "20261216"
 
 # How a series is drawn, decided by counting the distinct values of its whole column
 # (see SeriesState.kind). A string column with >= STRING_TEXT_THRESHOLD distinct values is
